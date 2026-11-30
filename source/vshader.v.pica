@@ -40,7 +40,7 @@
 	mov outtc0, intc
 
 	; vertex colour (baked shading) * per-object tint
-	mul outclr, incol, tint
+	mul outclr, tint, incol
 
 	end
 .end
