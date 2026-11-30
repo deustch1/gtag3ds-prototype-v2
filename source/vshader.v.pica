@@ -1,0 +1,46 @@
+; ---------------------------------------------------------------------------
+; Gorilla Tag 3DS prototype - vertex shader (PICA200 assembly)
+;
+;   position  = mvp * vec4(inpos, 1)
+;   texcoord  = intc
+;   color     = incol * tint        (tint is set per object from the C code)
+; ---------------------------------------------------------------------------
+
+; Uniforms (set from main.c)
+.fvec mvp[4]
+.fvec tint
+
+; Constants
+.constf myconst(0.0, 1.0, -1.0, 0.5)
+.alias  zeros myconst.xxxx
+.alias  ones  myconst.yyyy
+
+; Outputs
+.out outpos position
+.out outtc0 texcoord0
+.out outclr color
+
+; Inputs (vertex attributes)
+.alias inpos v0
+.alias intc  v1
+.alias incol v2
+
+.proc main
+	; Force w = 1 for the position
+	mov r0.xyz, inpos
+	mov r0.w,   ones
+
+	; outpos = mvp * r0
+	dp4 outpos.x, mvp[0], r0
+	dp4 outpos.y, mvp[1], r0
+	dp4 outpos.z, mvp[2], r0
+	dp4 outpos.w, mvp[3], r0
+
+	; texture coordinate
+	mov outtc0, intc
+
+	; vertex colour (baked shading) * per-object tint
+	mul outclr, incol, tint
+
+	end
+.end
