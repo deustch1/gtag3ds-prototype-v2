@@ -30,3 +30,12 @@ jobs:
             gorilla3ds.3dsx
             gorilla3ds.smdh
           if-no-files-found: error
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags')
+        with:
+          files: |
+            gorilla3ds.3dsx
+            gorilla3ds.smdh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
