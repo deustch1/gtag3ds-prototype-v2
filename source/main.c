@@ -11,9 +11,8 @@
  *    Scheme 2 PAD+TOUCH   : Circle Pad = left hand, touch screen = right hand
  *    Scheme 3 ALT-TOUCH   : touch LEFT half = left hand, RIGHT half = right hand
  *    L / ZL = left hand up / down     R / ZR = right hand up / down
- *    A (hold) ............ grab: the ball if a hand is close, otherwise any surface
- *                          a hand is touching (ledges, walls, ramp, basket rim)
- *    D-Pad Down .......... tap = summon ball into right hand, hold = grip/throw ball
+ *    A or D-Pad Down ..... (hold) grab any surface a hand is touching: ledges, walls,
+ *                          blocks, the ramp.  Hang from it, pull yourself up, let go to fling.
  *    B ................... respawn      START ... exit
  *    Touch screen ........ settings menu (in touch schemes tap [SETTINGS] / [CLOSE])
  *
@@ -57,7 +56,7 @@ extern const u32 vshader_shbin_size;
 #define DEG2RAD            (PI_F / 180.0f)
 #define GRAVITY            9.8f
 
-#define BODY_R             0.28f    /* body collision sphere                 */
+#define BODY_R             0.36f    /* body collision sphere                 */
 #define EYE_UP             0.12f    /* camera height above body centre       */
 #define SHOULDER_X         0.24f    /* shoulder sideways offset              */
 #define SHOULDER_Y        (-0.12f)  /* shoulder height relative to body      */
@@ -69,21 +68,15 @@ extern const u32 vshader_shbin_size;
 #define MAX_BODY_SPEED     14.0f    /* hard speed cap for the player         */
 #define PUSH_TOLERANCE     0.15f    /* hand counts as pushing if v.n <= this */
 #define LAUNCH_SMOOTH      0.5f     /* take-off velocity smoothing (0..1)    */
-#define BODY_FLOOR_FRICTION 5.0f    /* 1/s, body resting on a surface        */
-#define PLANTED_FRICTION   3.0f     /* 1/s, hand dragging a surface (free)   */
+#define BODY_FLOOR_FRICTION 2.0f    /* 1/s, body resting on a surface (lower = glidier) */
+#define PLANTED_FRICTION   1.5f     /* 1/s, hand dragging a surface (free)   */
 #define SUPPORT_NY         0.5f     /* surfaces this flat can hold you up    */
 #define WALL_DRAG          0.08f    /* per-frame drag from one wall contact  */
+#define ELBOW_R            0.055f   /* drawn elbow joint radius              */
 
-#define BALL_R             0.26f
-#define BALL_CUBE_HALF     0.15f
-#define BALL_BOUNCE        0.60f
-#define BALL_FRICTION      1.6f
-#define GRAB_R             0.36f
-#define MAX_BALL_SPEED     30.0f
-#define TAP_TIME           0.25f    /* D-Pad Down tap / hold boundary        */
 
 #define GYRO_RAW_PER_DPS   14.375f
-#define GYRO_DEADZONE_DPS  0.8f
+#define GYRO_DEADZONE_DPS  1.0f
 #define DPAD_TURN_DPS      100.0f
 
 #define CPAD_FULL          150.0f   /* Circle Pad raw full scale             */
@@ -92,14 +85,6 @@ extern const u32 vshader_shbin_size;
 
 #define STEREO_IOD_MAX     0.14f    /* eye separation at full 3D slider      */
 #define STEREO_FOCAL       3.0f     /* zero-parallax distance (metres)       */
-
-/* Basket (rim centre and trigger zone) */
-#define BASKET_X           7.0f
-#define BASKET_Y           3.1f
-#define BASKET_Z          (-13.2f)
-#define BASKET_IN          0.6f     /* half-size of the square opening       */
-#define GOAL_Y            (BASKET_Y - 0.05f)
-#define GOAL_HALF          0.5f
 
 #define SKY_COLOR          0x87CEEBFF
 #define DISPLAY_TRANSFER_FLAGS \
@@ -231,11 +216,9 @@ typedef struct {
 	int dpadMode;    /* DPAD_*                                */
 	int fovMode;     /* FOV_*                                 */
 	int furSkin;     /* 0..5                                  */
-	int ballSkin;    /* 0..3                                  */
 } Settings;
 
-static Settings g_set = { 2, 2, 3, 1, 4, SCHEME_DUAL, 0, 0, DPAD_SMOOTH, FOV_NORMAL, 0, 0 };
-static u32  g_goals = 0;
+static Settings g_set = { 2, 2, 3, 1, 4, SCHEME_DUAL, 0, 0, DPAD_SMOOTH, FOV_NORMAL, 0 };
 static bool g_saveDirty = false;
 static int  g_saveDelay = 0;
 static char g_saveStatus[32] = "SAVE: --";
@@ -249,11 +232,11 @@ static float st_gyro(void)      { return 0.25f * (float)g_set.gyro; }
 static void mark_dirty(void) { g_saveDirty = true; g_saveDelay = 24; }
 
 #define SAVE_MAGIC   0x33445447u      /* "GTD3" */
-#define SAVE_VERSION 1u
-#define SAVE_FIELDS  12
-typedef struct { u32 magic, version; u32 v[SAVE_FIELDS]; u32 goals; u32 check; } SaveFile;
+#define SAVE_VERSION 2u
+#define SAVE_FIELDS  11
+typedef struct { u32 magic, version; u32 v[SAVE_FIELDS]; u32 check; } SaveFile;
 
-static const int k_setMax[SAVE_FIELDS] = { 6, 6, 6, 5, 8, 2, 1, 1, 2, 2, 5, 3 };
+static const int k_setMax[SAVE_FIELDS] = { 6, 6, 6, 5, 8, 2, 1, 1, 2, 2, 5 };
 
 static int *setting_slot(int i)
 {
@@ -263,7 +246,7 @@ static int *setting_slot(int i)
 	case 4: return &g_set.gyro;      case 5: return &g_set.scheme;
 	case 6: return &g_set.autoReset; case 7: return &g_set.stickSwap;
 	case 8: return &g_set.dpadMode;  case 9: return &g_set.fovMode;
-	case 10: return &g_set.furSkin;  default: return &g_set.ballSkin;
+	default: return &g_set.furSkin;
 	}
 }
 
@@ -282,7 +265,6 @@ static void save_game(void)
 	s.magic = SAVE_MAGIC;
 	s.version = SAVE_VERSION;
 	for (int i = 0; i < SAVE_FIELDS; i++) s.v[i] = (u32)*setting_slot(i);
-	s.goals = g_goals;
 	s.check = save_check(&s);
 	FILE *f = fopen(SAVE_PATH, "wb");
 	if (!f) { snprintf(g_saveStatus, sizeof(g_saveStatus), "SAVE: NO SD CARD"); return; }
@@ -305,7 +287,6 @@ static void load_game(void)
 	}
 	for (int i = 0; i < SAVE_FIELDS; i++)
 		if (s.v[i] <= (u32)k_setMax[i]) *setting_slot(i) = (int)s.v[i];
-	g_goals = s.goals;
 	snprintf(g_saveStatus, sizeof(g_saveStatus), "SAVE: LOADED");
 }
 
@@ -313,10 +294,9 @@ static void load_game(void)
  *  Procedural textures (8x8 Morton-swizzled RGBA8)
  * ------------------------------------------------------------------------- */
 enum {
-	T_GRASS, T_STONE, T_BLUE, T_YELLOW, T_WOOD, T_RIM, T_BOARD, T_WHITE, T_SHADOW,
+	T_GRASS, T_STONE, T_BLUE, T_YELLOW, T_WOOD, T_WHITE, T_SHADOW,
 	T_FUR0,                      /* 6 hand-fur skins   */
-	T_BALL0 = T_FUR0 + 6,        /* 4 ball skins       */
-	NUM_TEX = T_BALL0 + 4
+	NUM_TEX = T_FUR0 + 6
 };
 
 static C3D_Tex g_tex[NUM_TEX];
@@ -398,27 +378,6 @@ static void gen_wood(void)           /* 64x64: horizontal wooden planks */
 		}
 }
 
-static void gen_rim(void)            /* 32x32: orange painted metal with dark bands */
-{
-	for (int y = 0; y < 32; y++)
-		for (int x = 0; x < 32; x++) {
-			int n = noise_i(6);
-			int band = ((x / 8) & 1) ? 0 : -45;
-			g_lin[y * 32 + x] = rgba(235 + n + band / 3, 92 + n + band, 20 + n / 2);
-		}
-}
-
-static void gen_board(void)          /* 32x32: white backboard with red frame lines */
-{
-	for (int y = 0; y < 32; y++)
-		for (int x = 0; x < 32; x++) {
-			int n = noise_i(3);
-			bool line = (x < 2) || (y < 2) || (x == 15) || (y == 15);
-			if (line) g_lin[y * 32 + x] = rgba(200 + n, 40, 40);
-			else      g_lin[y * 32 + x] = rgba(238 + n, 238 + n, 244 + n);
-		}
-}
-
 static void gen_white(void)          /* 8x8 plain white (used for tint overlays) */
 {
 	for (int i = 0; i < 64; i++) g_lin[i] = rgba(255, 255, 255);
@@ -451,33 +410,6 @@ static void gen_fur(int skin)        /* 32x32: fur strands in the chosen colour 
 			if (((x + y * 5) % 13) == 0)   d += 30;
 			if (y < 3) d -= 28;      /* darker cuff line along one edge */
 			g_lin[y * 32 + x] = rgba(c[0] + d, c[1] + d, c[2] + d);
-		}
-}
-
-static const char *k_ballNames[4] = { "Orange Striped", "Lava Orb", "Beach Ball", "Gold Cube" };
-
-static void gen_ball(int skin)       /* 32x32 ball skins */
-{
-	if (skin == 3) { gen_tile(240, 190, 40, 150, 100, 10, 255, 240, 150); return; }
-	for (int y = 0; y < 32; y++)
-		for (int x = 0; x < 32; x++) {
-			u32 px;
-			if (skin == 0) {                               /* orange/red stripes */
-				int s = (y / 4) & 1;
-				int n = noise_i(6);
-				px = s ? rgba(255 + n, 128 + n, 14) : rgba(214 + n, 26, 26);
-				if ((y % 4) == 0) px = rgba(255, 232, 150);
-			} else if (skin == 1) {                        /* lava orb */
-				bool crack = (((x * 3 + y * 5) % 11) == 0) || (((x * 7 + 64 - y * 2) % 13) == 0);
-				int n = noise_i(10);
-				px = crack ? rgba(255, 150 + n, 20) : rgba(48 + n, 14 + n / 2, 8);
-			} else {                                       /* beach ball panels */
-				static const int pan[6][3] = { {230,40,40}, {250,230,70}, {245,245,245}, {50,110,230}, {50,200,90}, {245,245,245} };
-				int p = (x * 6) / 32;
-				px = rgba(pan[p][0], pan[p][1], pan[p][2]);
-				if ((x * 6) % 32 < 2) px = rgba(60, 60, 60);
-			}
-			g_lin[y * 32 + x] = px;
 		}
 }
 
@@ -525,12 +457,9 @@ static bool build_textures(void)
 	gen_tile(46, 96, 214,  18, 36, 128,  120, 168, 255);       ok &= upload_texture(T_BLUE, 32, 32, false);
 	gen_tile(240, 200, 44, 156, 108, 10, 255, 238, 140);       ok &= upload_texture(T_YELLOW, 32, 32, false);
 	gen_wood();                                                ok &= upload_texture(T_WOOD, 64, 64, false);
-	gen_rim();                                                 ok &= upload_texture(T_RIM, 32, 32, false);
-	gen_board();                                               ok &= upload_texture(T_BOARD, 32, 32, false);
 	gen_white();                                               ok &= upload_texture(T_WHITE, 8, 8, false);
 	gen_shadow();                                              ok &= upload_texture(T_SHADOW, 32, 32, true);
 	for (int i = 0; i < 6; i++) { gen_fur(i);                  ok &= upload_texture(T_FUR0 + i, 32, 32, false); }
-	for (int i = 0; i < 4; i++) { gen_ball(i);                 ok &= upload_texture(T_BALL0 + i, 32, 32, false); }
 	return ok;
 }
 
@@ -590,17 +519,6 @@ static void build_level(void)
 	/* Two tall parallel walls 1.8 m apart: wall-bounce / pinch-climb corridor */
 	add_solid(T_STONE, -1.15f, 5.0f, -12.0f, 0.25f, 5.0f, 6.0f, 0.0f, 2.0f);
 	add_solid(T_BLUE,   1.15f, 5.0f, -12.0f, 0.25f, 5.0f, 6.0f, 0.0f, 2.0f);
-
-	/* Goal basket: tall wall behind the platform, backboard, 4 thin rim bars */
-	add_solid(T_STONE, 7.0f, 4.5f, -14.5f, 3.5f, 4.5f, 0.5f, 0.0f, 2.0f);               /* wall      */
-	add_solid(T_BOARD, BASKET_X, BASKET_Y + 0.5f, -13.94f, 1.3f, 0.8f, 0.06f, 0.0f, 2.6f); /* backboard */
-	{
-		float t = 0.04f, in = BASKET_IN, e = in + t;
-		add_solid(T_RIM, BASKET_X - e, BASKET_Y, BASKET_Z, t, t, in + 2.0f * t, 0.0f, 0.5f); /* left   */
-		add_solid(T_RIM, BASKET_X + e, BASKET_Y, BASKET_Z, t, t, in + 2.0f * t, 0.0f, 0.5f); /* right  */
-		add_solid(T_RIM, BASKET_X, BASKET_Y, BASKET_Z - e, in, t, t, 0.0f, 0.5f);            /* back   */
-		add_solid(T_RIM, BASKET_X, BASKET_Y, BASKET_Z + e, in, t, t, 0.0f, 0.5f);            /* front  */
-	}
 }
 
 /* local -> world rotation about X (and its inverse), used by solids */
@@ -681,12 +599,12 @@ static bool ground_below(V3 p, float *outY, V3 *outN)
  * ------------------------------------------------------------------------- */
 typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 
-#define MAX_VERTS 1280
+#define MAX_VERTS 2048
 static Vertex g_cpuVerts[MAX_VERTS];
 static int    g_nVerts;
 static Vertex *g_vbo;
 static int    g_texStart[NUM_TEX], g_texCount[NUM_TEX];
-static int    g_cubeStart, g_quadStart, g_ringStart;
+static int    g_cubeStart, g_quadStart, g_ringStart, g_sphereStart, g_sphereCount;
 
 static float shade_for_normal(V3 n)
 {
@@ -744,6 +662,30 @@ static Vertex mkv(float x, float y, float z, float u, float v, float a)
 	return r;
 }
 
+/* Unit sphere (diameter 1, centred): round hands and elbow joints */
+static void emit_sphere(void)
+{
+	const int SEG = 12, RINGS = 8;
+	for (int i = 0; i < RINGS; i++) {
+		float t0 = PI_F * (float)i / (float)RINGS, t1 = PI_F * (float)(i + 1) / (float)RINGS;
+		for (int j = 0; j < SEG; j++) {
+			float p0 = 2.0f * PI_F * (float)j / (float)SEG, p1 = 2.0f * PI_F * (float)(j + 1) / (float)SEG;
+			float th[4] = { t0, t0, t1, t1 }, ph[4] = { p0, p1, p1, p0 };
+			Vertex q[4];
+			for (int k = 0; k < 4; k++) {
+				V3 n = v3(sinf(th[k]) * cosf(ph[k]), cosf(th[k]), sinf(th[k]) * sinf(ph[k]));
+				float sh = shade_for_normal(n);
+				q[k].x = 0.5f * n.x; q[k].y = 0.5f * n.y; q[k].z = 0.5f * n.z;
+				q[k].u = 2.0f * ph[k] / (2.0f * PI_F);
+				q[k].v = th[k] / PI_F;
+				q[k].r = q[k].g = q[k].b = sh;
+				q[k].a = 1.0f;
+			}
+			push_quad(q);
+		}
+	}
+}
+
 static bool build_geometry(void)
 {
 	g_nVerts = 0;
@@ -754,9 +696,13 @@ static bool build_geometry(void)
 				emit_box(g_solids[i].c, g_solids[i].h, g_solids[i].cs, g_solids[i].sn, g_solids[i].tile, true);
 		g_texCount[t] = g_nVerts - g_texStart[t];
 	}
-	/* unit cube (side 1, centred) used for hands, arms and the ball */
+	/* unit cube (side 1, centred) used for the arm segments */
 	g_cubeStart = g_nVerts;
 	emit_box(v3(0, 0, 0), v3(0.5f, 0.5f, 0.5f), 1.0f, 0.0f, 1.0f, false);
+
+	g_sphereStart = g_nVerts;
+	emit_sphere();
+	g_sphereCount = g_nVerts - g_sphereStart;
 
 	/* unit quad lying in the XZ plane (drop shadows) */
 	g_quadStart = g_nVerts;
@@ -807,32 +753,17 @@ typedef struct {
 } Hand;
 
 typedef struct {
-	V3    p, v, w;      /* position, velocity, angular velocity (world)  */
-	float q[4];         /* orientation quaternion (w, x, y, z)            */
-	int   held;         /* -1 = free, 0 = left hand, 1 = right hand       */
-} Ball;
-
-typedef struct {
 	float sx[2], sz[2]; /* per hand: X (right +) and Z (forward +), -1..1 */
 	int   ydir[2];      /* per hand: +1 raise, -1 lower, 0 neutral        */
-	bool  gripA;        /* A held: grab ball or surface                   */
-	bool  gripD;        /* D-Pad Down held: ball grip                     */
-	bool  summon;       /* D-Pad Down pressed this frame                  */
-	bool  gripPress;    /* A or D-Pad Down pressed this frame             */
+	bool  grab;         /* A or D-Pad Down held: grab the touched surface */
 } GameInput;
 
 static V3    g_pos, g_vel;
 static float g_yaw, g_pitch;               /* radians */
 static Hand  g_hand[2];
-static Ball  g_ball;
-static V3    g_ballPrev;
-static bool  g_latch = false;              /* summoned ball stays in hand */
-static float g_dHold = 0.0f;
 static M4    g_proj;
 
 /* effects / messages */
-static float g_goalFlash = 0.0f;           /* 1 -> 0, gold border + "GOAL!" */
-static float g_goalCooldown = 0.0f;
 static float g_slap = 0.0f;                /* 1 -> 0, hard-slap vignette    */
 static float g_fovCur = 75.0f;
 static char  g_msg[40] = "";
@@ -852,17 +783,6 @@ static V3 shoulder_pos(int h)
 	return v3add(g_pos, yaw_rot(local, g_yaw));
 }
 
-static void ball_reset(void)
-{
-	g_ball.p = v3(1.5f, 0.5f, 6.5f);
-	g_ball.v = v3(0, 0, 0);
-	g_ball.w = v3(0, 0, 0);
-	g_ball.q[0] = 1; g_ball.q[1] = g_ball.q[2] = g_ball.q[3] = 0;
-	g_ball.held = -1;
-	g_ballPrev = g_ball.p;
-	g_latch = false;
-}
-
 static void reset_player(void)
 {
 	g_pos = v3(0.0f, 0.5f, 9.0f);
@@ -875,7 +795,6 @@ static void reset_player(void)
 		hd->H = shoulder_pos(h);
 		hd->anchor = hd->H;
 	}
-	ball_reset();
 }
 
 /* Move a hand toward its target in small steps so it can never tunnel
@@ -903,6 +822,7 @@ static bool move_hand(V3 *H, V3 target, V3 *nOut)
 
 static void body_collide(void)
 {
+	bool onSurface = false;
 	for (int it = 0; it < 4; it++) {
 		bool any = false;
 		for (int i = 0; i < g_nSolids; i++) {
@@ -911,80 +831,16 @@ static void body_collide(void)
 				g_pos = v3add(g_pos, v3mul(n, pen));
 				float vn = v3dot(g_vel, n);
 				if (vn < 0.0f) g_vel = v3sub(g_vel, v3mul(n, vn));
-				if (n.y > 0.6f) {                    /* standing / lying on something */
-					float f = 1.0f - BODY_FLOOR_FRICTION * DT;
-					g_vel.x *= f; g_vel.z *= f;
-				}
+				if (n.y > 0.6f) onSurface = true;    /* standing / lying on something */
 				any = true;
 			}
 		}
 		if (!any) break;
 	}
-}
-
-static void ball_step(void)
-{
-	Ball *b = &g_ball;
-	const int SUB = 2;
-	const float h = DT / (float)SUB;
-	for (int s = 0; s < SUB; s++) {
-		b->v.y -= GRAVITY * h;
-		b->p = v3add(b->p, v3mul(b->v, h));
-		for (int it = 0; it < 3; it++) {
-			bool any = false;
-			for (int i = 0; i < g_nSolids; i++) {
-				V3 n; float pen;
-				if (!sphere_vs_solid(&g_solids[i], b->p, BALL_R, &n, &pen)) continue;
-				any = true;
-				b->p = v3add(b->p, v3mul(n, pen));
-				float vn = v3dot(b->v, n);
-				if (vn < 0.0f) {
-					float e = (vn < -1.2f) ? BALL_BOUNCE : 0.0f;   /* no jitter when resting */
-					b->v = v3sub(b->v, v3mul(n, (1.0f + e) * vn));
-				}
-				V3 vn_v = v3mul(n, v3dot(b->v, n));
-				V3 vt = v3sub(b->v, vn_v);
-				b->v = v3add(vn_v, v3mul(vt, clampf(1.0f - BALL_FRICTION * h, 0.0f, 1.0f)));
-				V3 wr = v3mul(v3cross(n, vt), 1.0f / BALL_R);        /* rolling spin */
-				b->w = v3add(b->w, v3mul(v3sub(wr, b->w), clampf(10.0f * h, 0.0f, 1.0f)));
-			}
-			if (!any) break;
-		}
-		b->v = v3mul(b->v, 1.0f - 0.02f * h);
-		b->w = v3mul(b->w, 1.0f - 0.40f * h);
+	if (onSurface) {                                 /* ground friction: once per frame */
+		float f = clampf(1.0f - BODY_FLOOR_FRICTION * DT, 0.0f, 1.0f);
+		g_vel.x *= f; g_vel.z *= f;
 	}
-	{ float sp = v3len(b->v); if (sp > MAX_BALL_SPEED) b->v = v3mul(b->v, MAX_BALL_SPEED / sp); }
-}
-
-static void ball_integrate_orientation(void)
-{
-	Ball *b = &g_ball;
-	float qw = b->q[0], qx = b->q[1], qy = b->q[2], qz = b->q[3];
-	float wx = b->w.x, wy = b->w.y, wz = b->w.z;
-	float hd = 0.5f * DT;
-	float nw = qw + hd * (-wx * qx - wy * qy - wz * qz);
-	float nx = qx + hd * ( wx * qw + wy * qz - wz * qy);
-	float ny = qy + hd * ( wy * qw + wz * qx - wx * qz);
-	float nz = qz + hd * ( wz * qw + wx * qy - wy * qx);
-	float l = sqrtf(nw * nw + nx * nx + ny * ny + nz * nz);
-	if (l < 1e-6f) { nw = 1; nx = ny = nz = 0; l = 1; }
-	b->q[0] = nw / l; b->q[1] = nx / l; b->q[2] = ny / l; b->q[3] = nz / l;
-}
-
-static void ball_basis(V3 *ax, V3 *ay, V3 *az)
-{
-	float w = g_ball.q[0], x = g_ball.q[1], y = g_ball.q[2], z = g_ball.q[3];
-	*ax = v3(1 - 2 * (y * y + z * z), 2 * (x * y + w * z),     2 * (x * z - w * y));
-	*ay = v3(2 * (x * y - w * z),     1 - 2 * (x * x + z * z), 2 * (y * z + w * x));
-	*az = v3(2 * (x * z + w * y),     2 * (y * z - w * x),     1 - 2 * (x * x + y * y));
-}
-
-static void score_goal(void)
-{
-	g_goals++;
-	g_goalFlash = 1.0f;
-	g_goalCooldown = 1.2f;
-	save_game();                         /* goals are saved right away */
 }
 
 /* One fixed 1/60 s simulation step. dyaw/dpitch = gyro/D-Pad look (radians). */
@@ -1036,50 +892,10 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		}
 	}
 
-	/* 3) Ball grip decisions (summon / latch / grab / release) */
-	bool gripWant = in->gripA || in->gripD;
-	bool thrown = false;
-	int  thrownHand = -1;
-	if (in->summon) {
-		if (g_ball.held < 0) {                           /* D-Pad Down tap: ball jumps into right hand */
-			g_ball.p = g_hand[1].H;
-			g_ball.v = v3(0, 0, 0);
-			g_ball.w = v3(0, 0, 0);
-			g_ball.held = 1;
-			g_ballPrev = g_ball.p;
-			g_latch = true;
-			g_dHold = 0.0f;
-			g_hand[1].grabbed = false;
-		} else {
-			g_latch = false;                             /* already holding: ordinary grip press */
-		}
-	} else if (in->gripPress) {
-		g_latch = false;
-	}
-	if (g_latch && in->gripD) {
-		g_dHold += dt;
-		if (g_dHold >= TAP_TIME) g_latch = false;        /* it was a hold, not a tap */
-	}
-	if (g_ball.held >= 0 && !gripWant && !g_latch) {     /* release -> throw */
-		thrown = true;
-		thrownHand = g_ball.held;
-		g_ball.held = -1;
-	}
-	if (g_ball.held < 0 && gripWant) {                   /* grab if a free hand is close */
-		float best = GRAB_R;
-		int bh = -1;
-		for (int h = 0; h < 2; h++) {
-			if (g_hand[h].grabbed) continue;
-			float d = v3len(v3sub(g_hand[h].H, g_ball.p));
-			if (d < best) { best = d; bh = h; }
-		}
-		if (bh >= 0) g_ball.held = bh;
-	}
-
-	/* 4) Surface grabs: hold A while a hand touches something (and has no ball) */
+	/* 3) Surface grabs: hold A (or D-Pad Down) while a hand touches something */
 	for (int h = 0; h < 2; h++) {
 		Hand *hd = &g_hand[h];
-		if (!in->gripA || g_ball.held == h) {
+		if (!in->grab) {
 			hd->grabbed = false;
 		} else if (!hd->grabbed && hd->contact) {
 			hd->grabbed = true;
@@ -1087,7 +903,7 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		}
 	}
 
-	/* 5) Which hands are acting on the body */
+	/* 4) Which hands are acting on the body */
 	for (int h = 0; h < 2; h++) {
 		Hand *hd = &g_hand[h];
 		hd->pushing = hd->contact && !hd->grabbed && (v3dot(hd->vrel, hd->n) <= PUSH_TOLERANCE);
@@ -1095,7 +911,7 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		hd->engaged = hd->pushing || hd->grabbed;
 	}
 
-	/* 6) Body velocity.  Gravity always acts.  A hand hanging from a surface (A),
+	/* 5) Body velocity.  Gravity always acts.  A hand hanging from a surface (A),
 	 *    pushing on a floor-like surface, or pinched against two opposing walls
 	 *    replaces the velocity with the exact inverse of its own velocity.  A single
 	 *    wall/ceiling contact lets you bounce off it, but you still slide down it. */
@@ -1155,9 +971,7 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		if (!g_hand[h].engaged) g_hand[h].launch = v3(0, 0, 0);
 	g_vel = v3clamp(v, MAX_BODY_SPEED);
 
-	if (thrown) g_ball.v = v3add(g_hand[thrownHand].vrel, g_vel);
-
-	/* 7) Integrate the body, keep it within arm's length of anchored hands,
+	/* 6) Integrate the body, keep it within arm's length of anchored hands,
 	 *    then keep it out of solid objects */
 	g_pos = v3add(g_pos, v3mul(g_vel, dt));
 	for (int h = 0; h < 2; h++) {
@@ -1169,41 +983,10 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 	}
 	body_collide();
 
-	/* 8) Ball: follow hand / hand taps / free physics / goal */
-	if (g_ball.held >= 0) {
-		Hand *hd = &g_hand[g_ball.held];
-		g_ball.p = v3add(g_ball.p, v3mul(v3sub(hd->H, g_ball.p), 0.45f));
-		g_ball.v = v3add(hd->vrel, g_vel);
-		g_ball.w = v3mul(g_ball.w, 0.9f);
-	} else {
-		for (int h = 0; h < 2; h++) {                    /* slap the ball with a hand */
-			Hand *hd = &g_hand[h];
-			V3 d = v3sub(g_ball.p, hd->H);
-			float dist = v3len(d), minD = HAND_R + BALL_R;
-			if (dist < minD && dist > 1e-4f) {
-				V3 n = v3mul(d, 1.0f / dist);
-				V3 vh = v3add(hd->vrel, g_vel);
-				float rel = v3dot(v3sub(g_ball.v, vh), n);
-				g_ball.p = v3add(hd->H, v3mul(n, minD));
-				if (rel < 0.0f) g_ball.v = v3sub(g_ball.v, v3mul(n, 1.6f * rel));
-			}
-		}
-		ball_step();
-	}
-	ball_integrate_orientation();
-
-	if (g_goalCooldown > 0.0f) g_goalCooldown -= dt;
-	if (g_goalCooldown <= 0.0f && g_ballPrev.y > GOAL_Y && g_ball.p.y <= GOAL_Y &&
-	    fabsf(g_ball.p.x - BASKET_X) < GOAL_HALF && fabsf(g_ball.p.z - BASKET_Z) < GOAL_HALF)
-		score_goal();
-	g_ballPrev = g_ball.p;
-
-	/* 9) effects + safety respawns */
+	/* 7) effects + safety respawn */
 	g_slap = fmaxf(0.0f, g_slap - 3.0f * dt);
-	g_goalFlash = fmaxf(0.0f, g_goalFlash - 0.55f * dt);
 	if (g_msgTimer > 0) g_msgTimer--;
 	if (g_pos.y < -12.0f || fabsf(g_pos.x) > 60.0f || fabsf(g_pos.z) > 80.0f) reset_player();
-	if (g_ball.p.y < -12.0f) ball_reset();
 }
 
 /* ---------------------------------------------------------------------------
@@ -1212,11 +995,28 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 static int   g_yawAxis = 2, g_pitchAxis = 1;     /* 0=x 1=y 2=z of angularRate */
 static float g_yawSign = 1.0f, g_pitchSign = 1.0f;
 static int   g_calStage = 0;                     /* 0 idle, 1 yaw, 2 pitch */
+static bool  g_calPending = false;               /* wizard starts once the sensor is re-zeroed */
 static float g_calTimer = 0.0f;
 static float g_calSum[3];
 static char  g_calMsg[48] = "";
-static float g_gyroBias[3];
-static bool  g_gyroInit = false;
+static float g_gyroBias[3];                      /* resting offset of the sensor */
+static float g_gyroC[3];                         /* bias-corrected raw rates (shown on the HUD) */
+
+/* The sensor can output junk for a moment after it is switched on and every
+ * unit has a small resting offset.  If that offset is not removed the camera
+ * slowly turns by itself, so: ignore the first second, then average a still
+ * second to learn the offset, and keep re-learning it whenever the 3DS rests. */
+#define GYRO_WARMUP    60        /* frames ignored right after enabling the sensor   */
+#define GYRO_COLLECT   60        /* frames averaged to find the resting offset       */
+#define GYRO_STILL     40.0f     /* max raw spread allowed while zeroing             */
+#define GYRO_TRACK_N   30        /* frames in the "is it resting?" window            */
+#define GYRO_TRACK_SPREAD 14.0f  /* raw spread that still counts as resting          */
+#define GYRO_TRACK_MAX 60.0f     /* never track away from the offset by more than this */
+static int   g_gyroState = 0;                    /* 0 warm-up, 1 zeroing, 2 running */
+static int   g_gyroCount = 0, g_gyroTries = 0, g_gNonZero = 0;
+static float g_gSum[3], g_gMin[3], g_gMax[3];
+static float g_ring[GYRO_TRACK_N][3];
+static int   g_ringPos = 0, g_ringFill = 0;
 
 static int best_axis(const float s[3], int exclude, float *val)
 {
@@ -1230,30 +1030,92 @@ static int best_axis(const float s[3], int exclude, float *val)
 	return best;
 }
 
+static void gyro_collect_reset(void)
+{
+	g_gyroCount = 0; g_gNonZero = 0;
+	for (int i = 0; i < 3; i++) { g_gSum[i] = 0.0f; g_gMin[i] = 1e9f; g_gMax[i] = -1e9f; }
+}
+
+static void gyro_begin_zero(void)
+{
+	g_gyroState = 0; g_gyroCount = 0; g_gyroTries = 0;
+	g_ringPos = 0; g_ringFill = 0;
+}
+
+/* Calibration wizard: re-zero first, then 2 quick gestures (turn left, tilt up) */
 static void start_calibration(void)
 {
-	g_calStage = 1;
-	g_calTimer = 2.0f;
-	memset(g_calSum, 0, sizeof(g_calSum));
+	g_calPending = true;
+	g_calStage = 0;
+	gyro_begin_zero();
 }
 
 /* raw = gyro axes (x,y,z) in raw units.  Outputs this frame's look change in radians. */
 static void process_gyro(const float raw[3], float *dyaw, float *dpitch)
 {
-	float c[3], dps[3];
-	if (!g_gyroInit) {
-		for (int i = 0; i < 3; i++) g_gyroBias[i] = raw[i];
-		g_gyroInit = true;
+	*dyaw = 0.0f;
+	*dpitch = 0.0f;
+
+	if (g_gyroState == 0) {                                   /* warm-up */
+		snprintf(g_calMsg, sizeof(g_calMsg), "GYRO: HOLD STILL...");
+		if (++g_gyroCount >= GYRO_WARMUP) { g_gyroState = 1; gyro_collect_reset(); }
+		return;
 	}
+	if (g_gyroState == 1) {                                   /* learn the resting offset */
+		snprintf(g_calMsg, sizeof(g_calMsg), "GYRO: HOLD STILL...");
+		for (int i = 0; i < 3; i++) {
+			g_gSum[i] += raw[i];
+			if (raw[i] < g_gMin[i]) g_gMin[i] = raw[i];
+			if (raw[i] > g_gMax[i]) g_gMax[i] = raw[i];
+		}
+		if (raw[0] != 0.0f || raw[1] != 0.0f || raw[2] != 0.0f) g_gNonZero++;
+		if (++g_gyroCount >= GYRO_COLLECT) {
+			bool still = g_gNonZero >= GYRO_COLLECT / 2;      /* sensor really delivering data */
+			for (int i = 0; i < 3; i++)
+				if (g_gMax[i] - g_gMin[i] > GYRO_STILL) still = false;
+			if (!still && ++g_gyroTries < 8) { gyro_collect_reset(); return; }
+			for (int i = 0; i < 3; i++) g_gyroBias[i] = g_gSum[i] / (float)g_gyroCount;
+			g_gyroState = 2;
+			g_calMsg[0] = 0;
+			set_msg(still ? "GYRO ZEROED" : "GYRO: NO STEADY SIGNAL", 120);
+			if (g_calPending) {
+				g_calPending = false;
+				g_calStage = 1; g_calTimer = 2.0f;
+				memset(g_calSum, 0, sizeof(g_calSum));
+			}
+		}
+		return;
+	}
+
+	/* running: keep re-learning the offset while the 3DS is resting */
+	g_ring[g_ringPos][0] = raw[0]; g_ring[g_ringPos][1] = raw[1]; g_ring[g_ringPos][2] = raw[2];
+	g_ringPos = (g_ringPos + 1) % GYRO_TRACK_N;
+	if (g_ringFill < GYRO_TRACK_N) g_ringFill++;
+	if (g_ringFill == GYRO_TRACK_N && g_calStage == 0) {
+		float mean[3];
+		bool resting = true;
+		for (int i = 0; i < 3; i++) {
+			float lo = 1e9f, hi = -1e9f, sum = 0.0f;
+			for (int k = 0; k < GYRO_TRACK_N; k++) {
+				float v = g_ring[k][i];
+				if (v < lo) lo = v;
+				if (v > hi) hi = v;
+				sum += v;
+			}
+			mean[i] = sum / (float)GYRO_TRACK_N;
+			if (hi - lo > GYRO_TRACK_SPREAD || fabsf(mean[i] - g_gyroBias[i]) > GYRO_TRACK_MAX) resting = false;
+		}
+		if (resting)
+			for (int i = 0; i < 3; i++) g_gyroBias[i] += (mean[i] - g_gyroBias[i]) * 0.05f;
+	}
+
+	float c[3], dps[3];
 	for (int i = 0; i < 3; i++) {
-		float d = raw[i] - g_gyroBias[i];
-		if (fabsf(d) < 25.0f) g_gyroBias[i] += d * 0.003f;   /* follow slow sensor drift */
 		c[i] = raw[i] - g_gyroBias[i];
+		g_gyroC[i] = c[i];
 		dps[i] = c[i] / GYRO_RAW_PER_DPS;
 		if (fabsf(dps[i]) < GYRO_DEADZONE_DPS) dps[i] = 0.0f;
 	}
-	*dyaw = 0.0f;
-	*dpitch = 0.0f;
 
 	if (g_calStage != 0) {
 		for (int i = 0; i < 3; i++) g_calSum[i] += c[i];
@@ -1267,15 +1129,19 @@ static void process_gyro(const float raw[3], float *dyaw, float *dpitch)
 			int ax = best_axis(g_calSum, g_calStage == 2 ? g_yawAxis : -1, &val);
 			if (ax < 0 || fabsf(val) < 3000.0f) {
 				g_calStage = 0;
-				snprintf(g_calMsg, sizeof(g_calMsg), "CAL FAILED - move more, retry");
+				g_calMsg[0] = 0;
+				set_msg("CAL FAILED - move more, retry", 180);
 			} else if (g_calStage == 1) {
 				g_yawAxis = ax; g_yawSign = signf(val);
 				g_calStage = 2; g_calTimer = 2.0f;
 				memset(g_calSum, 0, sizeof(g_calSum));
 			} else {
+				char t[40];
 				g_pitchAxis = ax; g_pitchSign = signf(val);
 				g_calStage = 0;
-				snprintf(g_calMsg, sizeof(g_calMsg), "CAL OK  yaw=%c pitch=%c", 'x' + g_yawAxis, 'x' + g_pitchAxis);
+				g_calMsg[0] = 0;
+				snprintf(t, sizeof(t), "CAL OK  yaw=%c pitch=%c", 'x' + g_yawAxis, 'x' + g_pitchAxis);
+				set_msg(t, 180);
 			}
 		}
 		return;
@@ -1295,7 +1161,7 @@ static char g_grid[GRID_H][GRID_W + 1];
 static char g_rowSgr[GRID_H];
 
 enum { ID_ARMSPEED, ID_REACH, ID_CSBOOST, ID_DEADZONE, ID_GYRO,
-       ID_SCHEME, ID_AUTORESET, ID_SWAP, ID_DPAD, ID_FOV, ID_FUR, ID_BALL, ID_CALIB };
+       ID_SCHEME, ID_AUTORESET, ID_SWAP, ID_DPAD, ID_FOV, ID_FUR, ID_CALIB };
 enum { UK_NONE, UK_SLIDER, UK_TOGGLE, UK_BUTTON };
 typedef struct { int kind; const char *label; int id; } UiItem;
 
@@ -1306,9 +1172,9 @@ static const UiItem k_pages[3][5] = {
 	{ { UK_TOGGLE, "Ctrl Scheme", ID_SCHEME }, { UK_TOGGLE, "Arm Mode", ID_AUTORESET },
 	  { UK_TOGGLE, "Stick Swap", ID_SWAP }, { UK_TOGGLE, "D-Pad Turn", ID_DPAD }, { UK_NONE, "", 0 } },
 	{ { UK_TOGGLE, "Camera FOV", ID_FOV }, { UK_TOGGLE, "Hand Fur", ID_FUR },
-	  { UK_TOGGLE, "Ball Skin", ID_BALL }, { UK_BUTTON, "Gyro Calib", ID_CALIB }, { UK_NONE, "", 0 } }
+	  { UK_BUTTON, "Gyro Calib", ID_CALIB }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 } }
 };
-static const int   k_pageCount[3] = { 5, 4, 4 };
+static const int   k_pageCount[3] = { 5, 4, 3 };
 static const char *k_pageNames[3] = { "SLIDERS", "CONTROLS", "VISUALS" };
 static const char *k_schemeNames[NUM_SCHEMES] = { "DUAL-STICK", "PAD+TOUCH", "ALT-TOUCH" };
 
@@ -1353,7 +1219,6 @@ static void ui_value(int id, char *out, size_t n)
 	case ID_DPAD:     snprintf(out, n, "%s", g_set.dpadMode == DPAD_SMOOTH ? "SMOOTH" : (g_set.dpadMode == DPAD_SNAP45 ? "SNAP 45deg" : "SNAP 90deg")); break;
 	case ID_FOV:      snprintf(out, n, "%s", g_set.fovMode == FOV_NORMAL ? "75deg NORMAL" : (g_set.fovMode == FOV_WIDE ? "95deg WIDE" : "DYNAMIC")); break;
 	case ID_FUR:      snprintf(out, n, "%s", k_furNames[g_set.furSkin]); break;
-	case ID_BALL:     snprintf(out, n, "%s", k_ballNames[g_set.ballSkin]); break;
 	default:          snprintf(out, n, "TAP TO START"); break;
 	}
 }
@@ -1419,7 +1284,6 @@ static void g_box(int r0, int c0, int r1, int c1)
 static const char *hand_state(int h)
 {
 	if (g_hand[h].grabbed) return "WALL_GRAB";
-	if (g_ball.held == h) return "GRABBING";
 	if (g_hand[h].contact) return "SURFACE";
 	return "FREE";
 }
@@ -1432,18 +1296,11 @@ static void draw_telemetry(void)
 	g_putf(3, 2, "VEL %+5.1f %+5.1f %+5.1f", g_vel.x, g_vel.y, g_vel.z);
 	g_putf(4, 2, "SPD %4.1f m/s  HGT %4.1f", v3len(g_vel), g_pos.y);
 	g_putf(5, 2, "L:%-9s R:%-9s", hand_state(0), hand_state(1));
-	g_putf(6, 2, "GOALS: %u", (unsigned)g_goals);
+	g_putf(6, 2, "GYRO RAW %+4.0f %+4.0f %+4.0f", g_gyroC[0], g_gyroC[1], g_gyroC[2]);
 	g_putf(4, 28, "ARM %s", g_set.autoReset ? "AUTO" : "MAN");
-	if (g_goalFlash > 0.35f) {
-		g_put(7, 2, "*** GOAL! ***   *** GOAL! ***");
-		g_rowSgr[7] = '3';
-	} else if (g_msgTimer > 0) {
-		g_put(7, 2, g_msg);
-	} else if (g_calMsg[0]) {
-		g_put(7, 2, g_calMsg);
-	} else {
-		g_put(7, 2, g_saveStatus);
-	}
+	if (g_msgTimer > 0)      g_put(7, 2, g_msg);
+	else if (g_calMsg[0])    g_put(7, 2, g_calMsg);
+	else                     g_put(7, 2, g_saveStatus);
 	if (g_set.scheme != SCHEME_DUAL) {              /* big top-right toggle for touch schemes */
 		g_put(1, 26, "############");
 		g_put(2, 26, g_menuOpen ? "# [CLOSE]  #" : "#[SETTINGS]#");
@@ -1488,8 +1345,8 @@ static void draw_touchzone(void)
 		g_putf(13, 2, "Circle Pad   = %s hand", g_set.stickSwap ? "RIGHT" : "LEFT");
 	}
 	g_put(24, 2, "L/ZL, R/ZR : hand up / down");
-	g_put(25, 2, "A: grab ball/surface  B: respawn");
-	g_put(26, 2, "D-Down tap: ball to hand");
+	g_put(25, 2, "A / D-Down (hold): grab surface");
+	g_put(26, 2, "B: respawn   SELECT: recenter");
 	g_put(27, 2, "X(hold): scheme   Y: arm mode");
 	g_put(28, 2, "tap [SETTINGS] for options");
 	if (g_touchOwner == 1) {                                 /* live finger marker */
@@ -1580,10 +1437,7 @@ static void read_input(GameInput *in, float *dpadYaw, u32 down, u32 held)
 	/* triggers + grips */
 	in->ydir[0] = ((held & KEY_L) ? 1 : 0) + ((held & KEY_ZL) ? -1 : 0);
 	in->ydir[1] = ((held & KEY_R) ? 1 : 0) + ((held & KEY_ZR) ? -1 : 0);
-	in->gripA     = (held & KEY_A) != 0;
-	in->gripD     = (held & KEY_DDOWN) != 0;
-	in->summon    = (down & KEY_DDOWN) != 0;
-	in->gripPress = (down & (KEY_A | KEY_DDOWN)) != 0;
+	in->grab = (held & (KEY_A | KEY_DDOWN)) != 0;
 
 	/* sticks + touch */
 	circlePosition cp, cs;
@@ -1687,13 +1541,61 @@ static void draw_vignette(float intensity, float r, float g, float b, float fovD
 	draw_range(&mvp, T_WHITE, g_ringStart, 24, tint);
 }
 
-/* colour overlay for hand state: 0 none, 1 contact, 2 ball grip, 3 wall grab */
+/* colour overlay for hand state: 0 none, 1 touching a surface, 2 grabbing a surface */
 static int hand_visual_state(int h)
 {
-	if (g_hand[h].grabbed) return 3;
-	if (g_ball.held == h)  return 2;
+	if (g_hand[h].grabbed) return 2;
 	if (g_hand[h].contact) return 1;
 	return 0;
+}
+
+/* Two-bone arm: where the elbow sits for a shoulder S and a hand H.  The elbow
+ * bends down and outward, so folding the arm (hand near the shoulder, or
+ * swinging behind the body) looks like a real arm instead of a spinning stick. */
+static V3 arm_elbow(int h, V3 S, V3 H)
+{
+	float a = reach_now() * 0.5f;                     /* upper arm = forearm length */
+	V3 d = v3sub(H, S);
+	float dist = v3len(d);
+	if (dist >= 1.998f * a) return v3mul(v3add(S, H), 0.5f);          /* fully straight */
+	V3 fwd = yaw_rot(v3(0, 0, -1), g_yaw);
+	V3 axis = (dist > 1e-4f) ? v3mul(d, 1.0f / dist) : fwd;
+	float side = (h == 0) ? -1.0f : 1.0f;
+	V3 out = yaw_rot(v3(side, 0, 0), g_yaw);
+	V3 pole = v3add(v3add(v3mul(out, 0.55f), v3(0, -1.0f, 0)), yaw_rot(v3(0, 0, -0.35f), g_yaw));
+	/* bend plane: use the real axis, but blend toward "forward" when the hand is
+	 * almost on the shoulder so the elbow cannot flick around */
+	float k = clampf(dist / 0.12f, 0.0f, 1.0f);
+	V3 planeAxis = v3norm(v3add(v3mul(axis, k), v3mul(fwd, 1.0f - k)));
+	V3 perp = v3sub(pole, v3mul(planeAxis, v3dot(pole, planeAxis)));
+	perp = v3sub(perp, v3mul(axis, v3dot(perp, axis)));             /* exactly perpendicular to the arm */
+	if (v3len(perp) < 0.05f) perp = v3sub(out, v3mul(axis, v3dot(out, axis)));
+	perp = v3norm(perp);
+	float half = 0.5f * dist;
+	float hgt = sqrtf(fmaxf(a * a - half * half, 0.0f));
+	return v3add(v3add(S, v3mul(axis, half)), v3mul(perp, hgt));
+}
+
+static void draw_sphere(const M4 *vp, V3 c, float radius, int tex, const float tint[4])
+{
+	M4 m = m4_basis(v3(2.0f * radius, 0, 0), v3(0, 2.0f * radius, 0), v3(0, 0, 2.0f * radius), c);
+	M4 mvp = m4_mul(vp, &m);
+	draw_range(&mvp, tex, g_sphereStart, g_sphereCount, tint);
+}
+
+/* a box stretched between two points (arm segment) */
+static void draw_limb(const M4 *vp, V3 a, V3 b, float thick, int tex, const float tint[4])
+{
+	V3 d = v3sub(b, a);
+	float len = v3len(d);
+	if (len < 0.02f) return;
+	V3 z = v3mul(d, 1.0f / len);
+	V3 x = v3cross(v3(0, 1, 0), z);
+	if (v3len(x) < 0.05f) x = v3cross(v3(1, 0, 0), z);
+	x = v3norm(x);
+	V3 y = v3cross(z, x);
+	M4 m = m4_basis(v3mul(x, thick), v3mul(y, thick), v3mul(z, len), v3mul(v3add(a, b), 0.5f));
+	draw_cube(vp, &m, tex, tint);
 }
 
 static void render_scene(void)
@@ -1706,82 +1608,45 @@ static void render_scene(void)
 	for (int t = 0; t < NUM_TEX; t++)
 		draw_range(&vp, t, g_texStart[t], g_texCount[t], k_white);
 
-	/* drop shadows (blended, no depth writes) */
+	/* drop shadows under the hands (blended, no depth writes) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-	draw_shadow(&vp, g_ball.p, BALL_R * 1.2f, 0.75f);
 	for (int h = 0; h < 2; h++) draw_shadow(&vp, g_hand[h].H, 0.16f, 0.55f);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 
-	/* ball (spinning cube) */
-	{
-		V3 ax, ay, az;
-		ball_basis(&ax, &ay, &az);
-		float s = BALL_CUBE_HALF * 2.0f;
-		M4 m = m4_basis(v3mul(ax, s), v3mul(ay, s), v3mul(az, s), g_ball.p);
-		draw_cube(&vp, &m, T_BALL0 + g_set.ballSkin, k_white);
-	}
-
-	/* arms + hands */
-	static const float k_state[4][4] = {
-		{ 0, 0, 0, 0 },
-		{ 1.00f, 0.95f, 0.15f, 0.50f },     /* yellow : touching a surface  */
-		{ 0.20f, 1.00f, 1.00f, 0.50f },     /* cyan   : gripping the ball   */
-		{ 1.00f, 0.50f, 0.05f, 0.60f }      /* orange : grabbing a surface  */
-	};
+	/* arms: shoulder -> elbow -> round hand */
+	V3 S[2], E[2];
+	const int fur = T_FUR0 + g_set.furSkin;
 	for (int h = 0; h < 2; h++) {
-		int st = hand_visual_state(h);
-		V3 S = shoulder_pos(h), H = g_hand[h].H;
-		V3 d = v3sub(H, S);
-		float len = v3len(d);
-		V3 armX = v3(0, 0, 0), armY = v3(0, 0, 0), armZ = v3(0, 0, 0), mid = v3(0, 0, 0);
-		bool drawArm = len > 0.03f;
-		if (drawArm) {
-			armZ = v3mul(d, 1.0f / len);
-			armX = v3cross(v3(0, 1, 0), armZ);
-			if (v3len(armX) < 0.05f) armX = v3cross(v3(1, 0, 0), armZ);
-			armX = v3norm(armX);
-			armY = v3cross(armZ, armX);
-			mid = v3mul(v3add(S, H), 0.5f);
-			M4 m = m4_basis(v3mul(armX, 0.075f), v3mul(armY, 0.075f), v3mul(armZ, len), mid);
-			draw_cube(&vp, &m, T_FUR0 + g_set.furSkin, k_white);
-		}
-		float c = cosf(g_yaw), s = sinf(g_yaw);
-		float fist = (st == 3) ? 0.78f : 1.0f;            /* closed fist when hanging on */
-		M4 hm = m4_basis(v3(0.17f * c * fist, 0, -0.17f * s * fist), v3(0, 0.13f * fist, 0),
-		                 v3(0.22f * s * fist, 0, 0.22f * c * fist), H);
-		draw_cube(&vp, &hm, T_FUR0 + g_set.furSkin, k_white);
+		S[h] = shoulder_pos(h);
+		E[h] = arm_elbow(h, S[h], g_hand[h].H);
+		float fist = (hand_visual_state(h) == 2) ? 0.85f : 1.0f;        /* closed fist when hanging on */
+		draw_limb(&vp, S[h], E[h], 0.075f, fur, k_white);
+		draw_limb(&vp, E[h], g_hand[h].H, 0.065f, fur, k_white);
+		draw_sphere(&vp, E[h], ELBOW_R, fur, k_white);
+		draw_sphere(&vp, g_hand[h].H, HAND_R * 1.15f * fist, fur, k_white);
 	}
 
 	/* state colour shells (blended over the fur) */
+	static const float k_state[3][4] = {
+		{ 0, 0, 0, 0 },
+		{ 1.00f, 0.95f, 0.15f, 0.50f },     /* yellow : touching a surface  */
+		{ 1.00f, 0.50f, 0.05f, 0.60f }      /* orange : grabbing a surface  */
+	};
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 	for (int h = 0; h < 2; h++) {
 		int st = hand_visual_state(h);
 		if (st == 0) continue;
-		V3 H = g_hand[h].H;
-		float c = cosf(g_yaw), s = sinf(g_yaw);
-		float fist = (st == 3) ? 0.78f : 1.0f, grow = 1.06f;
-		M4 hm = m4_basis(v3(0.17f * c * fist * grow, 0, -0.17f * s * fist * grow), v3(0, 0.13f * fist * grow, 0),
-		                 v3(0.22f * s * fist * grow, 0, 0.22f * c * fist * grow), H);
-		draw_cube(&vp, &hm, T_WHITE, k_state[st]);
-		V3 S = shoulder_pos(h);
-		V3 d = v3sub(H, S);
-		float len = v3len(d);
-		if (len > 0.03f) {
-			V3 z = v3mul(d, 1.0f / len);
-			V3 x = v3cross(v3(0, 1, 0), z);
-			if (v3len(x) < 0.05f) x = v3cross(v3(1, 0, 0), z);
-			x = v3norm(x);
-			V3 y = v3cross(z, x);
-			float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
-			M4 m = m4_basis(v3mul(x, 0.082f), v3mul(y, 0.082f), v3mul(z, len), v3mul(v3add(S, H), 0.5f));
-			draw_cube(&vp, &m, T_WHITE, tint);
-		}
+		float fist = (st == 2) ? 0.85f : 1.0f;
+		float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
+		draw_sphere(&vp, g_hand[h].H, HAND_R * 1.15f * fist * 1.07f, T_WHITE, k_state[st]);
+		draw_limb(&vp, S[h], E[h], 0.085f, T_WHITE, tint);
+		draw_limb(&vp, E[h], g_hand[h].H, 0.075f, T_WHITE, tint);
+		draw_sphere(&vp, E[h], ELBOW_R * 1.12f, T_WHITE, tint);
 	}
 
-	/* screen-edge vignettes (no depth test) */
+	/* hard-slap screen-edge vignette (no depth test) */
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	draw_vignette(g_slap * 0.85f, 1.0f, 0.93f, 0.85f, g_fovCur);        /* slap: bright white-warm */
-	draw_vignette(g_goalFlash * 0.90f, 1.0f, 0.80f, 0.10f, g_fovCur);   /* goal: gold              */
+	draw_vignette(g_slap * 0.85f, 1.0f, 0.93f, 0.85f, g_fovCur);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 }
 
