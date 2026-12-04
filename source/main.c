@@ -10,7 +10,8 @@
  *    Monster: grab a runner and HOLD them (that is safe).  To RIP them apart
  *             you must hold with BOTH hands and pull your arms apart.
  *    Runner:  survive until the timer runs out.
- *    Bots use the very same arm / body physics as you (a virtual controller).
+ *    Bots use the same arms / grabbing / ripping as you (a virtual controller), but
+ *             their body simply walks: runners always flee, the monster always chases.
  *
  *  CONTROLS
  *    Gyro ................ look.   SELECT = recenter,  hold SELECT 1.5 s = calibrate gyro
@@ -90,6 +91,7 @@ extern const u32 vshader_shbin_size;
 #define WALL_DRAG          0.35f    /* per-frame drag from one wall contact  */
 #define WALL_BOUNCE        0.25f    /* how hard a wall slap pushes you away  */
 #define ELBOW_R            0.055f   /* drawn elbow joint radius              */
+#define BOT_ACCEL_T        0.10f    /* bots: time (s) to reach their walking speed */
 
 #define GYRO_RAW_PER_DPS   14.375f
 #define GYRO_DEADZONE_DPS  1.0f
@@ -1180,6 +1182,8 @@ typedef struct {
 	bool  useY;
 	bool  grabA;        /* both hands grab                                 */
 	bool  grabH[2];     /* that hand grabs                                 */
+	bool  kin;          /* bots: body walks at (mx,mz) instead of pushing off hands */
+	float mx, mz;       /* bots: wanted horizontal body velocity (m/s, world axes)  */
 } GameInput;
 
 #define NUM_BOTS    5
@@ -1195,7 +1199,9 @@ typedef struct {
 	int   holder;                 /* monster actor holding me, or -1             */
 	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
 	/* bot brain */
-	float stun, think, phase, holdT, stuckT;
+	float stun, think, phase, holdT, stuckT, goalAge, nudge, cool;
+	int   stuckN, sightT, lastGoal;
+	bool  sees, selfPick;
 	V3    stuckPos;
 	int   goal, target;
 	float climb;                  /* smoothed slope under the bot (rise per metre) */
@@ -1312,7 +1318,7 @@ static void release_hand(Actor *m, int h)
 		v->holder = -1;
 		v->tear = 0.0f;
 		v->tearBase = 1e9f;
-		v->stun = 1.2f;
+		v->stun = 0.5f;
 	}
 }
 
@@ -1409,7 +1415,7 @@ static bool move_hand(V3 *H, V3 target, V3 *nOut)
 	return contact;
 }
 
-static void body_collide(Actor *a)
+static void body_collide(Actor *a, bool friction)
 {
 	bool onSurface = false;
 	for (int it = 0; it < 4; it++) {
@@ -1426,7 +1432,7 @@ static void body_collide(Actor *a)
 		}
 		if (!any) break;
 	}
-	if (onSurface) {                                 /* ground friction: once per frame */
+	if (onSurface && friction) {                    /* ground friction: once per frame */
 		float f = clampf(1.0f - BODY_FLOOR_FRICTION * DT, 0.0f, 1.0f);
 		a->vel.x *= f; a->vel.z *= f;
 	}
@@ -1510,6 +1516,12 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 			V3 n = hd->n;
 			hd->contact = move_hand(&hd->H, target, &n);
 			hd->n = n;
+			V3 sh = shoulder_pos(a, h);                          /* a hand left stranded behind a corner: bring it home */
+			if (v3len(v3sub(hd->H, sh)) > reach * 1.3f) {
+				hd->H = v3add(sh, v3mul(v3norm(v3sub(target, sh)), 0.15f));
+				resolve_sphere(&hd->H, HAND_R, NULL);
+				hd->contact = false;
+			}
 			if (e == 0 && hd->contact && !hd->wasContact) {        /* hard-slap vignette */
 				float vin = -v3dot(hd->vrel, n);
 				if (vin > 3.5f) g_slap = fmaxf(g_slap, clampf(0.25f + (vin - 3.5f) / 9.0f, 0.25f, 1.0f));
@@ -1531,13 +1543,14 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 				Actor *v = &g_act[i];
 				if (i == e || !v->alive || v->monster) continue;
 				if (v->holder >= 0 && v->holder != e) continue;
+				if (in->kin && a->hand[1 - h].held >= 0 && a->hand[1 - h].held != i) continue;   /* bots: both hands on ONE victim */
 				float dd = v3len(v3sub(v->pos, hd->H));
 				if (dd < bd && los(hd->H, v->pos)) { bd = dd; best = i; }
 			}
 			if (best >= 0) { hd->held = best; g_act[best].holder = e; }
 		}
 		if (!wants || hd->held >= 0) hd->grabbed = false;
-		else if (!hd->grabbed && hd->contact) { hd->grabbed = true; hd->anchor = hd->H; }
+		else if (!hd->grabbed && hd->contact && !in->kin) { hd->grabbed = true; hd->anchor = hd->H; }   /* bots never hang on walls */
 	}
 
 	/* 3b) Drag what we hold along with the hands.  Holding with BOTH hands and then
@@ -1589,6 +1602,19 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 	if (a->holder >= 0) {                                   /* being held: the holder moves us */
 		a->vel = v3(0, 0, 0);
 		for (int h = 0; h < 2; h++) a->hand[h].launch = v3(0, 0, 0);
+	} else if (in->kin) {
+		/* 5-bot) Bots walk: the body is steered at the wanted ground speed (the arm gait is
+		 *    just for show) so a bot can never get flung, stuck on a hand or stall mid-stride.
+		 *    Gravity, walls, floors and ramps still work exactly like they do for you. */
+		V3 v = a->vel;
+		v.y -= GRAVITY * dt;
+		float k = 1.0f - expf(-dt / BOT_ACCEL_T);
+		v.x += (in->mx - v.x) * k;
+		v.z += (in->mz - v.z) * k;
+		a->vel = v3clamp(v, MAX_BODY_SPEED);
+		for (int h = 0; h < 2; h++) a->hand[h].launch = v3(0, 0, 0);
+		a->pos = v3add(a->pos, v3mul(a->vel, dt));
+		body_collide(a, false);
 	} else {
 		/* 5) Body velocity.  Gravity always acts.  A hand hanging from a surface, pushing
 		 *    on a floor-like surface, or pinched between two walls replaces the velocity with
@@ -1662,7 +1688,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 			float dist = v3len(d), maxD = reach * 1.03f;
 			if (dist > maxD) a->pos = v3add(a->pos, v3mul(d, 1.0f - maxD / dist));
 		}
-		body_collide(a);
+		body_collide(a, true);
 	}
 
 	/* 7) elbows + out-of-bounds safety */
@@ -1672,15 +1698,18 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 }
 
 /* ---------------------------------------------------------------------------
- *  Bots.  A bot is driven by a virtual controller: it fills in the same
- *  GameInput a player would (hand X/Z, hand height, grab) and then runs through
- *  the exact same actor_step() physics.  Walking is a gorilla gait: plant a hand,
- *  sweep it backward, lift it, swing it forward, plant the other hand.
+ *  Bots.  A bot is driven by a virtual controller: it fills in a GameInput (hand
+ *  X/Z, hand height, grab) and runs through actor_step() like a player does, so
+ *  its arms, hands, grabbing, holding and ripping work like yours.  The body
+ *  itself WALKS (the "kin" branch in actor_step) with a gorilla-style arm gait
+ *  drawn on top, so a bot can never get flung, stuck on a hand or stall mid-stride.
+ *
+ *    RUNNERS  never stand around.  They always run for a cell the monster can not
+ *             reach before them, and pick a new one as soon as it gets unsafe.
+ *    MONSTER  always chases the closest runner (by path), lunges, holds, rips.
  * ------------------------------------------------------------------------- */
-#define BOT_WANDER_SPEED  2.2f
 #define BOT_FLEE_SPEED    3.5f
 #define BOT_MONSTER_SPEED 3.9f
-#define FLEE_R            14.0f
 #define BOT_STANCE_Y      (-0.55f)  /* hand height while planted on the floor   */
 #define BOT_LIFT_Y        (-0.36f)  /* hand height while swinging forward       */
 #define BOT_SPREAD        0.22f     /* hands this far out from the shoulders    */
@@ -1688,7 +1717,18 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 #define BOT_STROKE_FRAC   0.56f     /* share of the cycle a hand is planted     */
 #define BOT_TURN_RATE     7.0f      /* rad/s                                    */
 #define BOT_LUNGE_R       1.8f
+#define BOT_SIGHT_R       8.0f      /* monster runs straight at a runner it sees */
 #define BOT_HOLD_T        0.7f      /* hold a catch this long, then pull apart  */
+#define BOT_HOLD_MAX      4.0f      /* ... and give up and let go after this long */
+
+static int g_dmField[NNODE];        /* steps from the monster to every cell     */
+static int g_dmNode = -1;
+
+static void refresh_monster_field(void)
+{
+	int n = node_of(g_act[g_monster].pos);
+	if (n != g_dmNode) { bfs(n, g_dmField); g_dmNode = n; }
+}
 
 static void bot_stance(GameInput *in, float z)
 {
@@ -1699,13 +1739,19 @@ static void bot_stance(GameInput *in, float z)
 	}
 }
 
-static void bot_gait(Actor *b, V3 wish, float speed, GameInput *in, float *dyaw)
+/* Turns the bot toward `wish`, draws the arm gait for the speed it really walks at, and
+ * returns how well it is lined up (1 = facing the way it wants to go, 0 = facing away). */
+static float bot_gait(Actor *b, V3 wish, float speed, GameInput *in, float *dyaw)
 {
-	if (v3len(wish) < 0.01f || speed < 0.01f) { bot_stance(in, 0.1f); b->climb *= 0.9f; return; }
+	if (v3len(wish) < 0.01f || speed < 0.01f) { bot_stance(in, 0.1f); b->climb *= 0.9f; return 0.0f; }
 	float want = atan2f(-wish.x, -wish.z);
 	float diff = wrap_pi(want - b->yaw);
 	float mt = BOT_TURN_RATE * DT;
 	*dyaw = clampf(diff, -mt, mt);
+	float rem = fabsf(wrap_pi(want - (b->yaw + *dyaw)));
+	float align = clampf(1.0f - rem / 2.0f, 0.0f, 1.0f);
+	float eff = speed * align;
+	if (eff < 0.15f) { bot_stance(in, 0.1f); return align; }
 	V3 dl = yaw_unrot(wish, b->yaw + *dyaw);                 /* wish in the body frame */
 	float amp = BOT_STROKE / ARM_REACH;
 
@@ -1718,7 +1764,7 @@ static void bot_gait(Actor *b, V3 wish, float speed, GameInput *in, float *dyaw)
 	float climb = b->climb;
 	float liftD = (BOT_LIFT_Y - BOT_STANCE_Y) + 0.25f * fabsf(climb);
 
-	float freq = speed * BOT_STROKE_FRAC / (2.0f * BOT_STROKE);
+	float freq = eff * BOT_STROKE_FRAC / (2.0f * BOT_STROKE);
 	b->phase += freq * DT;
 	b->phase -= floorf(b->phase);
 	for (int h = 0; h < 2; h++) {
@@ -1736,6 +1782,7 @@ static void bot_gait(Actor *b, V3 wish, float speed, GameInput *in, float *dyaw)
 		in->sz[h] = dl.z * u * amp;
 		in->yset[h] = BOT_STANCE_Y + climb * u * amp + lift;
 	}
+	return align;
 }
 
 /* where to walk next along the BFS field b->dist: aim down the corridor, not at corners */
@@ -1758,22 +1805,48 @@ static bool bot_path_wish(Actor *b, V3 *wish)
 	return true;
 }
 
-static void bot_pick_escape(Actor *b)
+/* Runner: choose the cell to run to.  A cell is "safe" when the runner gets there well
+ * before the monster (the monster is a bit faster, hence the 1.25).  Among safe cells it
+ * prefers ones far from the monster, keeps its old pick unless something is clearly
+ * better (no dithering), and never picks the cell it is already standing on. */
+static void bot_pick_escape(Actor *b, int myNode)
 {
-	static int dm[NNODE], ds[NNODE];
-	int myNode = node_of(b->pos);
-	bfs(node_of(g_act[g_monster].pos), dm);
+	static int ds[NNODE];
+	refresh_monster_field();
 	bfs(myNode, ds);
 	int best = myNode;
 	float bs = -1e9f;
 	for (int c = 0; c < NNODE; c++) {
-		if (!g_nodeReach[c] || g_nodeRamp[c] || dm[c] >= 9999 || ds[c] >= 9999) continue;
-		float score = (float)dm[c] - 1.2f * (float)ds[c];
-		if (dm[c] <= ds[c]) score -= 20.0f;
+		if (!g_nodeReach[c] || g_nodeRamp[c] || g_dmField[c] >= 9999 || ds[c] >= 9999) continue;
+		float lead = (float)g_dmField[c] - 1.25f * (float)ds[c];
+		float score = 2.0f * fminf(lead, 6.0f) + 0.5f * (float)g_dmField[c] + frand01() * 3.0f;
+		if (lead < 1.0f) score -= 30.0f;                  /* the monster would get there first */
+		if (ds[c] == 0)  score -= 40.0f;                  /* never just stand where I am (even when cornered: dodge) */
+		if (c == b->goal) score += 4.0f;                  /* ...but keep the old pick unless another is clearly better */
+		if (c == b->lastGoal) score -= 5.0f;              /* and don't ping-pong back to the last one */
 		if (score > bs) { bs = score; best = c; }
 	}
+	if (best != b->goal) b->lastGoal = b->goal;
+	b->selfPick = (best == myNode);
 	b->goal = best;
+	b->goalAge = 0.0f;
 	bfs(best, b->dist);
+}
+
+/* Is the straight line a -> b (storey L) all over real floor?  Used so the monster only
+ * cuts corners where there is ground, never across a gap in the atrium. */
+static bool floor_clear(V3 a, V3 b, int L)
+{
+	float dx = b.x - a.x, dz = b.z - a.z;
+	int n = (int)(sqrtf(dx * dx + dz * dz) / 0.6f) + 1;
+	for (int i = 0; i <= n; i++) {
+		float t = (float)i / (float)n;
+		int cx = (int)floorf((a.x + dx * t) / CELL + (float)MAP_W * 0.5f);
+		int cz = (int)floorf((a.z + dz * t) / CELL + (float)MAP_H * 0.5f);
+		char ch = map_ch(L, cx, cz);
+		if ((ch != '.' && ch != 'p') || g_nodeRamp[node_id(L, cx, cz)]) return false;
+	}
+	return true;
 }
 
 static void bot_think(int e, GameInput *in, float *dyaw)
@@ -1782,6 +1855,7 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 	memset(in, 0, sizeof(*in));
 	*dyaw = 0.0f;
 	in->useY = true;
+	in->kin = true;
 	bot_stance(in, 0.1f);
 	if (!b->alive) return;
 
@@ -1791,26 +1865,38 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 			in->sz[h] = cosf(g_time * 7.0f + (float)h) * 0.8f;
 			in->yset[h] = 0.3f * sinf(g_time * 8.0f + (float)h);
 		}
+		b->stuckT = 0.0f; b->stuckN = 0; b->stuckPos = b->pos;
 		return;
 	}
 
 	b->think -= DT;
+	b->goalAge += DT;
+	if (b->cool > 0.0f) b->cool -= DT;
 	if (b->stun > 0.0f) b->stun -= DT;
 	bool running = (g_phase == PH_RUNNING);
-	if (g_phase == PH_END || (b->monster && !running) || b->stun > 0.0f) return;
+	if (g_phase == PH_END || (b->monster && !running) || b->stun > 0.0f) {
+		b->stuckT = 0.0f; b->stuckN = 0; b->stuckPos = b->pos;
+		return;
+	}
 
 	int myNode = node_of(b->pos);
 	V3 wish = v3(0, 0, 0);
-	float speed = BOT_WANDER_SPEED;
+	float speed = BOT_FLEE_SPEED;
+	bool lunge = false;
+	V3 lungeD = v3(0, 0, 0);
 
 	if (b->monster) {
 		speed = BOT_MONSTER_SPEED;
-		Actor *me = b;
-		bool h0 = me->hand[0].held >= 0, h1 = me->hand[1].held >= 0;
+		bool h0 = b->hand[0].held >= 0, h1 = b->hand[1].held >= 0;
 		if (h0 || h1) {                                       /* hold, then pull the arms apart */
-			int vi = h0 ? me->hand[0].held : me->hand[1].held;
-			bool both = (me->hand[0].held == vi && me->hand[1].held == vi);
+			int vi = h0 ? b->hand[0].held : b->hand[1].held;
+			bool both = (b->hand[0].held == vi && b->hand[1].held == vi);
 			b->holdT += DT;
+			if (b->holdT > BOT_HOLD_MAX) {                        /* can't rip from here: let go, then go again */
+				b->holdT = 0.0f;
+				b->cool = 1.2f;
+				return;
+			}
 			in->grabA = true;
 			V3 d = v3sub(g_act[vi].pos, b->pos);
 			*dyaw = clampf(wrap_pi(atan2f(-d.x, -d.z) - b->yaw), -BOT_TURN_RATE * DT, BOT_TURN_RATE * DT);
@@ -1823,60 +1909,99 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 				in->sx[0] = -1.0f; in->sx[1] = 1.0f;
 				in->sz[0] = in->sz[1] = 0.3f;
 			}
+			b->stuckT = 0.0f; b->stuckN = 0; b->stuckPos = b->pos;
 			return;
 		}
 		b->holdT = 0.0f;
-		if (b->think <= 0.0f) {                               /* pick the nearest runner */
+
+		/* pick the runner that is closest by PATH (not through walls), stick with it unless
+		 * another one is clearly closer */
+		bool tOK = b->target >= 0 && g_act[b->target].alive && !g_act[b->target].monster;
+		if (b->think <= 0.0f || !tOK) {
+			static int ds[NNODE];
+			bfs(myNode, ds);
 			int best = -1;
 			float bd = 1e9f;
 			for (int i = 0; i < NUM_ACTORS; i++) {
 				if (i == e || !g_act[i].alive || g_act[i].monster) continue;
-				float l = v3len(v3sub(g_act[i].pos, b->pos));
-				if (l < bd) { bd = l; best = i; }
+				float d = (float)ds[node_of(g_act[i].pos)];
+				if (i == b->target) d -= 2.0f;
+				if (d < bd) { bd = d; best = i; }
 			}
 			b->target = best;
 			bfs(best >= 0 ? node_of(g_act[best].pos) : myNode, b->dist);
-			b->think = 0.30f;
+			b->think = 0.25f;
 		}
-		if (b->target >= 0 && g_act[b->target].alive && !g_act[b->target].monster) {
-			Actor *t = &g_act[b->target];
-			V3 d = v3sub(t->pos, b->pos);
-			if (v3len(d) < BOT_LUNGE_R && los(v3add(b->pos, v3(0, 0.1f, 0)), t->pos)) {   /* lunge and grab */
-				in->grabA = true;
-				*dyaw = clampf(wrap_pi(atan2f(-d.x, -d.z) - b->yaw), -BOT_TURN_RATE * DT, BOT_TURN_RATE * DT);
-				float ry = clampf(d.y / ARM_REACH, -0.8f, 0.9f);
-				for (int h = 0; h < 2; h++) {
-					in->sx[h] = (h == 0 ? -0.2f : 0.2f);
-					in->sz[h] = 1.0f;
-					in->yset[h] = ry;
-				}
-				return;
+		if (b->target < 0) return;                            /* nobody left to chase */
+
+		Actor *t = &g_act[b->target];
+		V3 d = v3sub(t->pos, b->pos);
+		V3 flat = v3(d.x, 0.0f, d.z);
+		float dist = v3len(d);
+		if (dist < BOT_SIGHT_R && fabsf(d.y) < 1.6f && b->dist[myNode] <= 2) {   /* close by path (not across a gap) and on my level: do I see them? */
+			if (--b->sightT <= 0) {
+				b->sightT = 3;
+				b->sees = floor_clear(b->pos, t->pos, myNode / NCELL) && los(v3add(b->pos, v3(0, 0.1f, 0)), t->pos);
+			}
+		} else {
+			b->sees = false;
+		}
+		if (b->sees && v3len(flat) > 0.3f) wish = v3norm(flat);                  /* run straight at them */
+		else if (!bot_path_wish(b, &wish) && v3len(flat) > 0.3f && fabsf(d.y) < 1.6f) wish = v3norm(flat);
+		lunge = b->sees && dist < BOT_LUNGE_R && b->cool <= 0.0f;
+		lungeD = d;
+	} else {
+		/* runner: always heading somewhere the monster can not get to first */
+		refresh_monster_field();
+		int dg = b->dist[myNode];                             /* steps left to my current goal */
+		bool atGoal = (dg <= 0 || dg >= 9999);
+		bool stale = (b->think <= 0.0f) || (atGoal && (!b->selfPick || b->goalAge > 0.3f));
+		if (!stale && b->goalAge > 0.3f && (float)g_dmField[b->goal] < 1.25f * (float)dg + 1.0f)
+			stale = true;                                     /* the monster could beat me there now */
+		if (stale) {
+			bot_pick_escape(b, myNode);
+			b->think = (g_dmField[myNode] < 10) ? 0.35f : 1.0f;
+		}
+		bot_path_wish(b, &wish);
+	}
+
+	if (b->nudge > 0.0f) {                                    /* wedged: shuffle back toward the cell centre */
+		b->nudge -= DT;
+		V3 w = v3sub(node_pos(myNode), b->pos); w.y = 0.0f;
+		if (v3len(w) > 0.1f) wish = v3norm(w);
+	}
+
+	if (v3len(wish) > 0.01f) {
+		float align = bot_gait(b, wish, speed, in, dyaw);
+		in->mx = wish.x * speed * align;
+		in->mz = wish.z * speed * align;
+		if (v3len(v3sub(b->pos, b->stuckPos)) > 0.8f) { b->stuckPos = b->pos; b->stuckT = 0.0f; b->stuckN = 0; }
+		else if ((b->stuckT += DT) > 1.5f) {                  /* not getting anywhere */
+			b->stuckT = 0.0f; b->stuckPos = b->pos;
+			if (++b->stuckN >= 3) {                           /* last resort: hop to the next cell */
+				int nx = step_down(myNode, b->dist);
+				place_actor(e, nx != myNode ? nx : myNode);
+				g_dbgUnstick++;
+				b->stuckN = 0;
+			} else {
+				b->nudge = 0.6f;
 			}
 		}
 	} else {
-		bool threat = running && g_act[g_monster].alive && v3len(v3sub(g_act[g_monster].pos, b->pos)) < FLEE_R;
-		if (threat) {
-			speed = BOT_FLEE_SPEED;
-			if (b->think <= 0.0f) { bot_pick_escape(b); b->think = 0.5f; }
-		} else if (b->think <= 0.0f || myNode == b->goal || b->dist[myNode] >= 9999) {
-			b->goal = random_node();
-			bfs(b->goal, b->dist);
-			b->think = 4.0f + frand01() * 4.0f;
-		}
+		bot_stance(in, 0.1f);
+		b->stuckT = 0.0f; b->stuckN = 0; b->stuckPos = b->pos;
 	}
 
-	if (bot_path_wish(b, &wish)) {
-		bot_gait(b, wish, speed, in, dyaw);
-		if (v3len(v3sub(b->pos, b->stuckPos)) > 0.8f) { b->stuckPos = b->pos; b->stuckT = 0.0f; }
-		else if ((b->stuckT += DT) > 3.0f) {                  /* wedged somewhere: hop to the next cell */
-			int nx = step_down(myNode, b->dist);
-			place_actor(e, nx != myNode ? nx : myNode);
-			g_dbgUnstick++;
+	if (lunge) {                                              /* arms out, grab */
+		in->grabA = true;
+		if (v3len(wish) < 0.01f)
+			*dyaw = clampf(wrap_pi(atan2f(-lungeD.x, -lungeD.z) - b->yaw), -BOT_TURN_RATE * DT, BOT_TURN_RATE * DT);
+		float ry = clampf(lungeD.y / ARM_REACH, -0.8f, 0.9f);
+		for (int h = 0; h < 2; h++) {
+			in->sx[h] = (h == 0 ? -0.2f : 0.2f);
+			in->sz[h] = 1.0f;
+			in->yset[h] = ry;
 		}
-	} else {
-		bot_stance(in, 0.1f);
-		b->stuckT = 0.0f;
-		b->stuckPos = b->pos;
 	}
 }
 
