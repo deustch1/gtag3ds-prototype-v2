@@ -26,6 +26,12 @@
  *    B ................... respawn      START ... exit
  *    Touch screen ........ settings menu (in touch schemes tap SETTINGS / CLOSE)
  *
+ *  OLD 3DS (O3DS) MODE   (auto-detected, or force it: menu > INPUT > CONSOLE)
+ *    An old 3DS has no C-Stick and no ZL / ZR, so in this mode:
+ *    Circle Pad / touch screen aim the hands, L = left hand DOWN, R = right hand DOWN,
+ *    arm AUTO-RESET is always on (hands rest at the ready height), A = both hands grab.
+ *    The menu only shows the settings an old 3DS can actually use.
+ *
  *  WORLD UNITS: 1.0 = 1 metre.  +Y is up.  Yaw 0 looks toward -Z.
  *
  *  If the on-screen text ever looks upside-down on the top screen, change
@@ -83,6 +89,8 @@ extern const u32 vshader_shbin_size;
 #define Y_RATE             8.0f     /* shoulder-trigger rate (axis units/s)  */
 #define READY_Y            0.15f    /* AUTO-RESET: "ready" hand height       */
 #define MAX_BODY_SPEED     14.0f    /* hard speed cap                        */
+#define PUSH_MAX_SPEED     4.8f     /* most speed ONE arm push can give you (m/s, soft cap).
+                                       lower = calmer movement, higher = more launchy.   */
 #define PUSH_TOLERANCE     0.15f    /* hand counts as pushing if v.n <= this */
 #define LAUNCH_SMOOTH      0.5f     /* take-off velocity smoothing (0..1)    */
 #define BODY_FLOOR_FRICTION 2.0f    /* 1/s, body resting on a surface        */
@@ -137,6 +145,13 @@ static inline V3 v3clamp(V3 a, float maxLen)
 {
 	float l = v3len(a);
 	return (l > maxLen && l > 1e-6f) ? v3mul(a, maxLen / l) : a;
+}
+/* Soft speed limit: slow movements pass through 1:1, fast ones flatten out toward
+ * maxLen and never go past it (so a hard swing can not fling you across the map). */
+static inline V3 v3soft(V3 a, float maxLen)
+{
+	float l = v3len(a);
+	return (l > 1e-4f) ? v3mul(a, (maxLen * tanhf(l / maxLen)) / l) : a;
 }
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static inline float signf(float v) { return v < 0.0f ? -1.0f : 1.0f; }
@@ -231,6 +246,7 @@ static V3 yaw_unrot(V3 w, float yaw) { return yaw_rot(w, yaw); }
 enum { SCHEME_DUAL, SCHEME_PADTOUCH, SCHEME_ALTTOUCH, NUM_SCHEMES };
 enum { DPAD_SMOOTH, DPAD_SNAP45, DPAD_SNAP90 };
 enum { FOV_NORMAL, FOV_WIDE, FOV_DYNAMIC };
+enum { CONSOLE_AUTO, CONSOLE_NEW, CONSOLE_OLD };
 
 typedef struct {
 	int armSpeed;    /* 0..6  -> 0.50x .. 2.00x (0.25 steps) */
@@ -244,9 +260,10 @@ typedef struct {
 	int dpadMode;    /* DPAD_*                                */
 	int fovMode;     /* FOV_*                                 */
 	int furSkin;     /* 0..5                                  */
+	int console;     /* CONSOLE_*  (AUTO / NEW 3DS / OLD 3DS)  */
 } Settings;
 
-static Settings g_set = { 2, 2, 3, 1, 4, SCHEME_DUAL, 0, 0, DPAD_SMOOTH, FOV_NORMAL, 0 };
+static Settings g_set = { 2, 2, 3, 1, 4, SCHEME_DUAL, 0, 0, DPAD_SMOOTH, FOV_NORMAL, 0, CONSOLE_AUTO };
 static bool g_saveDirty = false;
 static int  g_saveDelay = 0;
 static char g_saveStatus[32] = "SAVE: --";
@@ -259,12 +276,29 @@ static float st_gyro(void)      { return 0.25f * (float)g_set.gyro; }
 
 static void mark_dirty(void) { g_saveDirty = true; g_saveDelay = 24; }
 
-#define SAVE_MAGIC   0x33445447u      /* "GTD3" */
-#define SAVE_VERSION 2u
-#define SAVE_FIELDS  11
-typedef struct { u32 magic, version; u32 v[SAVE_FIELDS]; u32 check; } SaveFile;
+/* ---- Old 3DS (O3DS) mode ----------------------------------------------------
+ * g_hwOld   : this really is an old 3DS (found out at start-up)
+ * g_o3ds    : O3DS mode is active - the hardware is old, or CONSOLE was set to OLD 3DS
+ * g_irrstOn : the New 3DS input service (C-Stick, ZL, ZR) is running
+ * The saved settings are never rewritten by this mode, so switching back keeps them. */
+static bool g_hwOld = false;
+static bool g_o3ds = false;
+static bool g_irrstOn = false;
 
-static const int k_setMax[SAVE_FIELDS] = { 6, 6, 6, 5, 8, 2, 1, 1, 2, 2, 5 };
+static void apply_console_mode(void)
+{
+	g_o3ds = (g_set.console == CONSOLE_OLD) || (g_set.console == CONSOLE_AUTO && g_hwOld);
+}
+static int  eff_scheme(void)    { return (g_o3ds && g_set.scheme == SCHEME_DUAL) ? SCHEME_PADTOUCH : g_set.scheme; }
+static bool eff_autoReset(void) { return g_o3ds || g_set.autoReset != 0; }
+
+#define SAVE_MAGIC   0x33445447u      /* "GTD3" */
+#define SAVE_VERSION 3u
+#define SAVE_FIELDS  12
+#define SAVE_FIELDS_V2 11             /* version 2 saves (before CONSOLE existed) still load */
+#define SAVE_WORDS   (2 + SAVE_FIELDS + 1)
+
+static const int k_setMax[SAVE_FIELDS] = { 6, 6, 6, 5, 8, 2, 1, 1, 2, 2, 5, 2 };
 
 static int *setting_slot(int i)
 {
@@ -274,29 +308,29 @@ static int *setting_slot(int i)
 	case 4: return &g_set.gyro;      case 5: return &g_set.scheme;
 	case 6: return &g_set.autoReset; case 7: return &g_set.stickSwap;
 	case 8: return &g_set.dpadMode;  case 9: return &g_set.fovMode;
-	default: return &g_set.furSkin;
+	case 10: return &g_set.furSkin;
+	default: return &g_set.console;
 	}
 }
 
-static u32 save_check(const SaveFile *s)
+static u32 save_check(const u32 *p, size_t words)
 {
-	const u32 *p = (const u32 *)s;
 	u32 c = 0x9E3779B9u;
-	for (size_t i = 0; i < sizeof(SaveFile) / 4 - 1; i++) c = (c * 31u) ^ p[i];
+	for (size_t i = 0; i < words; i++) c = (c * 31u) ^ p[i];
 	return c;
 }
 
 static void save_game(void)
 {
-	SaveFile s;
-	memset(&s, 0, sizeof(s));
-	s.magic = SAVE_MAGIC;
-	s.version = SAVE_VERSION;
-	for (int i = 0; i < SAVE_FIELDS; i++) s.v[i] = (u32)*setting_slot(i);
-	s.check = save_check(&s);
+	u32 s[SAVE_WORDS];
+	memset(s, 0, sizeof(s));
+	s[0] = SAVE_MAGIC;
+	s[1] = SAVE_VERSION;
+	for (int i = 0; i < SAVE_FIELDS; i++) s[2 + i] = (u32)*setting_slot(i);
+	s[2 + SAVE_FIELDS] = save_check(s, 2 + SAVE_FIELDS);
 	FILE *f = fopen(SAVE_PATH, "wb");
 	if (!f) { snprintf(g_saveStatus, sizeof(g_saveStatus), "NO SD CARD"); return; }
-	size_t n = fwrite(&s, sizeof(s), 1, f);
+	size_t n = fwrite(s, sizeof(s), 1, f);
 	fclose(f);
 	snprintf(g_saveStatus, sizeof(g_saveStatus), n == 1 ? "SAVED" : "SAVE FAILED");
 	g_saveDirty = false;
@@ -306,15 +340,19 @@ static void load_game(void)
 {
 	FILE *f = fopen(SAVE_PATH, "rb");
 	if (!f) { snprintf(g_saveStatus, sizeof(g_saveStatus), "NEW SAVE"); return; }
-	SaveFile s;
-	size_t n = fread(&s, sizeof(s), 1, f);
+	u32 s[SAVE_WORDS];
+	memset(s, 0, sizeof(s));
+	size_t bytes = fread(s, 1, sizeof(s), f);
 	fclose(f);
-	if (n != 1 || s.magic != SAVE_MAGIC || s.version != SAVE_VERSION || s.check != save_check(&s)) {
+	int nf = -1;                                   /* how many settings this file holds */
+	if (bytes == sizeof(s) && s[1] == SAVE_VERSION) nf = SAVE_FIELDS;
+	else if (bytes == (size_t)(2 + SAVE_FIELDS_V2 + 1) * 4u && s[1] == 2u) nf = SAVE_FIELDS_V2;
+	if (s[0] != SAVE_MAGIC || nf < 0 || s[2 + nf] != save_check(s, (size_t)(2 + nf))) {
 		snprintf(g_saveStatus, sizeof(g_saveStatus), "BAD SAVE IGNORED");
 		return;
 	}
-	for (int i = 0; i < SAVE_FIELDS; i++)
-		if (s.v[i] <= (u32)k_setMax[i]) *setting_slot(i) = (int)s.v[i];
+	for (int i = 0; i < nf; i++)
+		if (s[2 + i] <= (u32)k_setMax[i]) *setting_slot(i) = (int)s[2 + i];
 	snprintf(g_saveStatus, sizeof(g_saveStatus), "SETTINGS LOADED");
 }
 
@@ -1453,7 +1491,7 @@ static void place_actor(int e, int node)
 		hd->n = v3(0, 1, 0);
 		hd->held = -1;
 		if (e == 0) {
-			hd->y = g_set.autoReset ? READY_Y : 0.0f;
+			hd->y = eff_autoReset() ? READY_Y : 0.0f;
 		} else {
 			hd->y = -0.55f;
 			hd->L = v3((h == 0 ? -0.2f : 0.2f) * reach, -0.4f * reach, 0.1f * reach);
@@ -1477,7 +1515,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 	const float reach = a->reach;
 	const float vmax = HAND_MAX_SPEED * a->aspeed;
 	const float yrate = Y_RATE * a->aspeed;
-	const bool autoReset = (e == 0) && g_set.autoReset;
+	const bool autoReset = (e == 0) && eff_autoReset();
 
 	a->yaw = wrap_pi(a->yaw + dyaw);
 	a->pitch = clampf(a->pitch + dpitch, -1.50f, 1.50f);
@@ -1627,7 +1665,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 		for (int h = 0; h < 2; h++) {
 			Hand *hd = &a->hand[h];
 			if (!hd->engaged) continue;
-			V3 inv = v3mul(hd->vrel, -1.0f);
+			V3 inv = v3soft(v3mul(hd->vrel, -1.0f), PUSH_MAX_SPEED);   /* a swing is soft-capped */
 			acc = v3add(acc, inv);
 			nEng++;
 			V3 linv = inv;                                   /* take-off speed: walls give little push-off */
@@ -1649,7 +1687,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 				for (int h = 0; h < 2; h++) {
 					Hand *hd = &a->hand[h];
 					if (!hd->engaged) continue;
-					V3 inv = v3mul(hd->vrel, -1.0f), n = hd->n;
+					V3 inv = v3soft(v3mul(hd->vrel, -1.0f), PUSH_MAX_SPEED), n = hd->n;
 					float vnI = v3dot(inv, n), vnF = v3dot(v, n);
 					v = v3add(v, v3mul(n, (vnI * WALL_BOUNCE - vnF) * WALL_DRAG));      /* soft push-off */
 					V3 vt = v3sub(v, v3mul(n, v3dot(v, n)));
@@ -2440,9 +2478,9 @@ static void hud_build(void)
  *  Bottom-screen menu (touch).  Layout constants are shared by drawing + input.
  * ------------------------------------------------------------------------- */
 enum { ID_ARMSPEED, ID_REACH, ID_CSBOOST, ID_DEADZONE, ID_GYRO,
-       ID_SCHEME, ID_AUTORESET, ID_SWAP, ID_DPAD, ID_FOV, ID_FUR, ID_CALIB };
+       ID_SCHEME, ID_AUTORESET, ID_SWAP, ID_DPAD, ID_FOV, ID_FUR, ID_CONSOLE, ID_CALIB };
 enum { UK_NONE, UK_SLIDER, UK_TOGGLE, UK_BUTTON };
-typedef struct { int kind; const char *label; int id; } UiItem;
+typedef struct { int kind; const char *label; int id; int new3dsOnly; } UiItem;   /* new3dsOnly: hidden in O3DS mode */
 
 #define UI_NPAGES   4
 #define UI_TAB_Y    38
@@ -2452,16 +2490,16 @@ typedef struct { int kind; const char *label; int id; } UiItem;
 #define UI_ROW_STEP 30
 
 static const UiItem k_pages[UI_NPAGES][5] = {
-	{ { UK_SLIDER, "ARM SPEED", ID_ARMSPEED }, { UK_SLIDER, "ARM REACH", ID_REACH },
-	  { UK_SLIDER, "STICK BOOST", ID_CSBOOST }, { UK_SLIDER, "DEADZONE", ID_DEADZONE },
-	  { UK_SLIDER, "GYRO LOOK", ID_GYRO } },
-	{ { UK_TOGGLE, "CONTROLS", ID_SCHEME }, { UK_TOGGLE, "ARM MODE", ID_AUTORESET },
-	  { UK_TOGGLE, "STICKS", ID_SWAP }, { UK_TOGGLE, "D-PAD TURN", ID_DPAD }, { UK_NONE, "", 0 } },
-	{ { UK_TOGGLE, "FIELD OF VIEW", ID_FOV }, { UK_TOGGLE, "HAND FUR", ID_FUR },
-	  { UK_BUTTON, "GYRO SETUP", ID_CALIB }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 } },
-	{ { UK_NONE, "", 0 }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 } }
+	{ { UK_SLIDER, "ARM SPEED", ID_ARMSPEED, 0 }, { UK_SLIDER, "ARM REACH", ID_REACH, 0 },
+	  { UK_SLIDER, "STICK BOOST", ID_CSBOOST, 1 }, { UK_SLIDER, "DEADZONE", ID_DEADZONE, 0 },
+	  { UK_SLIDER, "GYRO LOOK", ID_GYRO, 0 } },
+	{ { UK_TOGGLE, "CONTROLS", ID_SCHEME, 0 }, { UK_TOGGLE, "ARM MODE", ID_AUTORESET, 1 },
+	  { UK_TOGGLE, "STICKS", ID_SWAP, 0 }, { UK_TOGGLE, "D-PAD TURN", ID_DPAD, 0 },
+	  { UK_TOGGLE, "CONSOLE", ID_CONSOLE, 0 } },
+	{ { UK_TOGGLE, "FIELD OF VIEW", ID_FOV, 0 }, { UK_TOGGLE, "HAND FUR", ID_FUR, 0 },
+	  { UK_BUTTON, "GYRO SETUP", ID_CALIB, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 } },
+	{ { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 } }
 };
-static const int   k_pageCount[UI_NPAGES] = { 5, 4, 3, 0 };
 static const char *k_pageNames[UI_NPAGES] = { "ARMS", "INPUT", "VIEW", "HELP" };
 static const char *k_schemeNames[NUM_SCHEMES] = { "DUAL-STICK", "PAD+TOUCH", "ALT-TOUCH" };
 
@@ -2470,22 +2508,44 @@ static bool g_menuOpen = false;     /* only used in the touch schemes */
 static int  g_touchOwner = 0;       /* 0 none, 1 arms, 2 menu         */
 static int  g_touchX = 0, g_touchY = 0;
 
-static bool ui_visible(void) { return g_set.scheme == SCHEME_DUAL || g_menuOpen; }
+static bool ui_visible(void) { return eff_scheme() == SCHEME_DUAL || g_menuOpen; }
+
+/* the rows of a page that exist in the current mode (O3DS mode hides the New 3DS only ones) */
+static int ui_visible_items(int page, const UiItem *out[5])
+{
+	int n = 0;
+	for (int i = 0; i < 5; i++) {
+		const UiItem *it = &k_pages[page][i];
+		if (it->kind == UK_NONE) continue;
+		if (it->new3dsOnly && g_o3ds) continue;
+		out[n++] = it;
+	}
+	return n;
+}
+
+/* next control scheme; an old 3DS has no C-Stick, so DUAL-STICK is skipped there */
+static int next_scheme(void)
+{
+	int s = eff_scheme();
+	do { s = (s + 1) % NUM_SCHEMES; } while (g_o3ds && s == SCHEME_DUAL);
+	return s;
+}
 
 static void ui_adjust(int id, int dir)
 {
 	if (id == ID_CALIB) { start_calibration(); g_menuOpen = false; return; }
+	if (id == ID_SCHEME) { g_set.scheme = next_scheme(); mark_dirty(); g_menuOpen = true; return; }
 	int *p = setting_slot(id);
 	int mx = k_setMax[id], old = *p;
 	if (id <= ID_GYRO) *p = clampi(*p + dir, 0, mx);                  /* sliders clamp */
 	else               *p = (*p + dir + (mx + 1)) % (mx + 1);         /* toggles cycle */
 	if (*p != old) mark_dirty();
-	if (id == ID_SCHEME) g_menuOpen = true;                           /* keep the menu up */
+	if (id == ID_CONSOLE) { apply_console_mode(); g_menuOpen = true; }   /* keep the menu up */
 }
 
 static void cycle_scheme(void)      /* hold-X shortcut */
 {
-	g_set.scheme = (g_set.scheme + 1) % NUM_SCHEMES;
+	g_set.scheme = next_scheme();
 	mark_dirty();
 }
 
@@ -2497,12 +2557,14 @@ static void ui_value(int id, char *out, size_t n)
 	case ID_CSBOOST:  snprintf(out, n, "%.2fx", st_csBoost()); break;
 	case ID_DEADZONE: snprintf(out, n, "%.2f", st_deadzone()); break;
 	case ID_GYRO:     if (g_set.gyro == 0) snprintf(out, n, "OFF"); else snprintf(out, n, "%.2fx", st_gyro()); break;
-	case ID_SCHEME:   snprintf(out, n, "%s", k_schemeNames[g_set.scheme]); break;
-	case ID_AUTORESET: snprintf(out, n, "%s", g_set.autoReset ? "AUTO RESET" : "MANUAL"); break;
+	case ID_SCHEME:   snprintf(out, n, "%s", k_schemeNames[eff_scheme()]); break;
+	case ID_AUTORESET: snprintf(out, n, "%s", eff_autoReset() ? "AUTO RESET" : "MANUAL"); break;
 	case ID_SWAP:     snprintf(out, n, "%s", g_set.stickSwap ? "SWAPPED" : "NORMAL"); break;
 	case ID_DPAD:     snprintf(out, n, "%s", g_set.dpadMode == DPAD_SMOOTH ? "SMOOTH" : (g_set.dpadMode == DPAD_SNAP45 ? "SNAP 45" : "SNAP 90")); break;
 	case ID_FOV:      snprintf(out, n, "%s", g_set.fovMode == FOV_NORMAL ? "75 NORMAL" : (g_set.fovMode == FOV_WIDE ? "95 WIDE" : "DYNAMIC")); break;
 	case ID_FUR:      snprintf(out, n, "%s", k_furNames[g_set.furSkin]); break;
+	case ID_CONSOLE:  snprintf(out, n, "%s", g_set.console == CONSOLE_AUTO ? (g_hwOld ? "AUTO: OLD" : "AUTO: NEW")
+	                                       : (g_set.console == CONSOLE_OLD ? "OLD 3DS" : "NEW 3DS")); break;
 	default:          snprintf(out, n, "TAP TO START"); break;
 	}
 }
@@ -2516,9 +2578,11 @@ static void ui_tap(int px, int py)
 		return;
 	}
 	if (py < UI_ROW_Y0) return;
+	const UiItem *vis[5];
+	int nvis = ui_visible_items(g_page, vis);
 	int idx = (py - UI_ROW_Y0) / UI_ROW_STEP;
-	if (idx >= k_pageCount[g_page]) return;
-	const UiItem *it = &k_pages[g_page][idx];
+	if (idx >= nvis) return;
+	const UiItem *it = vis[idx];
 	if (it->kind == UK_SLIDER) {
 		if (px >= 140 && px < 230) ui_adjust(it->id, -1);
 		else if (px >= 230)        ui_adjust(it->id, +1);
@@ -2529,7 +2593,7 @@ static void ui_tap(int px, int py)
 
 static bool in_menu_button(int px, int py)         /* MENU / CLOSE at the top right */
 {
-	return g_set.scheme != SCHEME_DUAL && px >= 222 && py < 32;
+	return eff_scheme() != SCHEME_DUAL && px >= 222 && py < 32;
 }
 
 static void ui_build(void)
@@ -2557,7 +2621,7 @@ static void ui_build(void)
 	else if (g_phase == PH_RUNNING)  snprintf(buf, sizeof(buf), "TIME %d:%02d   RUNNERS LEFT %d", secs / 60, secs % 60, count_runners());
 	else                             snprintf(buf, sizeof(buf), "ROUND OVER  NEXT IN %d", secs);
 	vb_text(b, 8, 23, 1, buf, C_CREAM);
-	if (g_set.scheme != SCHEME_DUAL) {
+	if (eff_scheme() != SCHEME_DUAL) {
 		vb_rect(b, 222, 4, 92, 24, g_menuOpen ? C_PANEL2 : C_YELLOW);
 		vb_text_c(b, 268, 8, 2, g_menuOpen ? "CLOSE" : "MENU", g_menuOpen ? C_CREAM : (Col){ 0.05f, 0.04f, 0.02f, 1.0f }, false);
 	} else {
@@ -2574,9 +2638,10 @@ static void ui_build(void)
 			vb_text_c(b, x + 36.5f, UI_TAB_Y + 5, 2, k_pageNames[i], sel ? (Col){ 0.05f, 0.04f, 0.02f, 1.0f } : C_GREY, false);
 		}
 		/* rows */
-		for (int i = 0; i < k_pageCount[g_page]; i++) {
-			const UiItem *it = &k_pages[g_page][i];
-			if (it->kind == UK_NONE) continue;
+		const UiItem *vis[5];
+		int nvis = ui_visible_items(g_page, vis);
+		for (int i = 0; i < nvis; i++) {
+			const UiItem *it = vis[i];
 			float y = (float)(UI_ROW_Y0 + i * UI_ROW_STEP);
 			char val[32];
 			ui_value(it->id, val, sizeof(val));
@@ -2603,7 +2668,7 @@ static void ui_build(void)
 			}
 		}
 		if (g_page == 3) {                                   /* help page */
-			static const char *k_help[] = {
+			static const char *k_helpNew[] = {
 				"GYRO + D-PAD ........ LOOK",
 				"L/ZL  R/ZR .......... HAND UP/DOWN",
 				"L+ZL OR R+ZR ........ THAT HAND GRABS",
@@ -2615,6 +2680,19 @@ static void ui_build(void)
 				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
 				"ARMS APART TO RIP THEM. HOLDING IS SAFE."
 			};
+			static const char *k_helpOld[] = {
+				"OLD 3DS MODE (AUTO-RESET ALWAYS ON)",
+				"GYRO + D-PAD ........ LOOK",
+				"L  R ................ THAT HAND DOWN",
+				"A ................... BOTH HANDS GRAB",
+				"B RESPAWN   START EXIT",
+				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
+				"HOLD X: CONTROLS   MENU: SETTINGS",
+				"MONSTER: GRAB A RUNNER AND HOLD.",
+				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
+				"ARMS APART TO RIP THEM. HOLDING IS SAFE."
+			};
+			const char **k_help = g_o3ds ? k_helpOld : k_helpNew;
 			for (int i = 0; i < 10; i++) vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, k_help[i], i >= 7 ? C_YELLOW : C_CREAM);
 		}
 	} else {
@@ -2622,7 +2700,7 @@ static void ui_build(void)
 		vb_rect(b, 6, 40, 308, 180, C_PANEL);
 		vb_rect(b, 6, 40, 308, 2, C_PANEL2); vb_rect(b, 6, 218, 308, 2, C_PANEL2);
 		vb_rect(b, 6, 40, 2, 180, C_PANEL2); vb_rect(b, 312, 40, 2, 180, C_PANEL2);
-		if (g_set.scheme == SCHEME_ALTTOUCH) {
+		if (eff_scheme() == SCHEME_ALTTOUCH) {
 			vb_rect(b, 159, 42, 2, 176, C_PANEL2);
 			vb_text_c(b, 83, 112, 2, "LEFT HAND", C_CREAM, false);
 			vb_text_c(b, 237, 112, 2, "RIGHT HAND", C_CREAM, false);
@@ -2638,7 +2716,7 @@ static void ui_build(void)
 	}
 
 	/* footer */
-	vb_text(b, 6, 224, 1, "HOLD X: CONTROLS  Y: ARM MODE  SELECT: RECENTER", C_GREY);
+	vb_text(b, 6, 224, 1, g_o3ds ? "OLD 3DS  HOLD X: CONTROLS  SELECT: RECENTER" : "HOLD X: CONTROLS  Y: ARM MODE  SELECT: RECENTER", C_GREY);
 	vb_text(b, 6, 232, 1, g_calMsg[0] ? g_calMsg : g_saveStatus, g_calMsg[0] ? C_YELLOW : C_GREY);
 	vb_flush(b, g_uiStart);
 }
@@ -2668,7 +2746,7 @@ static void read_cstick(circlePosition *cs)
 {
 	cs->dx = 0; cs->dy = 0;
 #ifdef HAVE_IRRST
-	irrstCstickRead(cs);
+	if (g_irrstOn) irrstCstickRead(cs);
 #else
 	if (hidCstickRead) hidCstickRead(cs);
 #endif
@@ -2680,6 +2758,11 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	memset(in, 0, sizeof(*in));
 	*dpadYaw = 0.0f;
 	*dpadPitch = 0.0f;
+
+	if (g_o3ds) {                               /* an old 3DS has no ZL / ZR (and no C-Stick) */
+		held &= ~(u32)(KEY_ZL | KEY_ZR);
+		down &= ~(u32)(KEY_ZL | KEY_ZR);
+	}
 
 	/* hold X (0.5 s): next control scheme */
 	if (held & KEY_X) {
@@ -2696,9 +2779,13 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 
 	if (down & KEY_B) reset_player();
 	if (down & KEY_Y) {                         /* MANUAL <-> AUTO-RESET arms */
-		g_set.autoReset ^= 1;
-		mark_dirty();
-		set_msg(g_set.autoReset ? "ARM MODE: AUTO-RESET" : "ARM MODE: MANUAL", 90);
+		if (g_o3ds) {
+			set_msg("OLD 3DS: AUTO-RESET ALWAYS ON", 90);
+		} else {
+			g_set.autoReset ^= 1;
+			mark_dirty();
+			set_msg(g_set.autoReset ? "ARM MODE: AUTO-RESET" : "ARM MODE: MANUAL", 90);
+		}
 	}
 
 	/* D-Pad turning */
@@ -2716,8 +2803,13 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	if (held & KEY_DDOWN) *dpadPitch -= DPAD_PITCH_DPS * DEG2RAD * DT;
 
 	/* triggers + grips: L+ZL (left) or R+ZR (right) together = that hand grabs */
-	in->ydir[0] = ((held & KEY_L) ? 1 : 0) + ((held & KEY_ZL) ? -1 : 0);
-	in->ydir[1] = ((held & KEY_R) ? 1 : 0) + ((held & KEY_ZR) ? -1 : 0);
+	if (g_o3ds) {                               /* old 3DS: the only triggers (L, R) lower that hand */
+		in->ydir[0] = (held & KEY_L) ? -1 : 0;
+		in->ydir[1] = (held & KEY_R) ? -1 : 0;
+	} else {
+		in->ydir[0] = ((held & KEY_L) ? 1 : 0) + ((held & KEY_ZL) ? -1 : 0);
+		in->ydir[1] = ((held & KEY_R) ? 1 : 0) + ((held & KEY_ZR) ? -1 : 0);
+	}
 	in->grabA = (held & KEY_A) != 0;
 	in->grabH[0] = (held & KEY_L) && (held & KEY_ZL);
 	in->grabH[1] = (held & KEY_R) && (held & KEY_ZR);
@@ -2726,6 +2818,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	circlePosition cp, cs;
 	hidCircleRead(&cp);
 	read_cstick(&cs);
+	if (g_o3ds) { cs.dx = 0; cs.dy = 0; }
 	bool touching = (held & KEY_TOUCH) != 0;
 	touchPosition tp;
 	tp.px = 0; tp.py = 0;
@@ -2752,7 +2845,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	shape_stick(cs.dx, cs.dy, CSTICK_FULL, dz * CSTICK_FULL, st_csBoost() - 1.0f, &csX, &csZ);
 	int L = g_set.stickSwap ? 1 : 0, R = 1 - L;       /* L = hand driven by the Circle Pad */
 
-	switch (g_set.scheme) {
+	switch (eff_scheme()) {
 	case SCHEME_DUAL:
 		in->sx[L] = padX; in->sz[L] = padZ;
 		in->sx[R] = csX;  in->sz[R] = csZ;
@@ -3061,8 +3154,13 @@ int main(int argc, char **argv)
 	gfxInitDefault();
 	gfxSet3D(true);
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+	{                                           /* old or new 3DS? (unknown = assume new) */
+		bool isNew = true;
+		if (R_SUCCEEDED(APT_CheckNew3DS(&isNew))) g_hwOld = !isNew;
+	}
+	apply_console_mode();
 #ifdef HAVE_IRRST
-	irrstInit();
+	if (!g_hwOld) { irrstInit(); g_irrstOn = true; }     /* the C-Stick / ZL / ZR service only exists on a New 3DS */
 #endif
 	HIDUSER_EnableGyroscope();
 
@@ -3109,6 +3207,7 @@ int main(int argc, char **argv)
 		               GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 
 		load_game();
+		apply_console_mode();
 		srand((unsigned)osGetTime());
 		start_round();
 	} else {
@@ -3121,8 +3220,10 @@ int main(int argc, char **argv)
 		u32 down = hidKeysDown();
 		u32 held = hidKeysHeld();
 #ifdef HAVE_IRRST
-		irrstScanInput();
-		held |= irrstKeysHeld();
+		if (g_irrstOn) {
+			irrstScanInput();
+			held |= irrstKeysHeld();
+		}
 #endif
 		if (down & KEY_START) break;
 		if (!ok) { gspWaitForVBlank(); continue; }
@@ -3159,7 +3260,7 @@ int main(int argc, char **argv)
 	if (g_saveDirty) save_game();
 	HIDUSER_DisableGyroscope();
 #ifdef HAVE_IRRST
-	irrstExit();
+	if (g_irrstOn) irrstExit();
 #endif
 	for (int i = 0; i < NUM_TEX; i++) C3D_TexDelete(&g_tex[i]);
 	if (g_vbo) linearFree(g_vbo);
