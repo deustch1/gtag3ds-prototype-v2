@@ -4,10 +4,13 @@
  *  code (no asset files).  Fixed 1/60 s physics, stereoscopic 3D (3D slider).
  *
  *  THE GAME
- *    Small yellow backrooms maze.  You + 5 bots.  Every round one random player is
- *    the MONSTER.  Monster: catch everybody before the timer ends - hold a hand
- *    grab near a runner (reach ~1.25 m) and keep holding: they get hurt, then are
- *    ripped apart.  Runner: survive until the timer runs out.
+ *    A three-storey backrooms: yellow maze, a tall atrium, a two-storey hall,
+ *    ramps up to a mezzanine and a tower, and small crawl holes through walls.
+ *    You + 5 bots.  Every round one random player is the MONSTER.
+ *    Monster: grab a runner and HOLD them (that is safe).  To RIP them apart
+ *             you must hold with BOTH hands and pull your arms apart.
+ *    Runner:  survive until the timer runs out.
+ *    Bots use the very same arm / body physics as you (a virtual controller).
  *
  *  CONTROLS
  *    Gyro ................ look.   SELECT = recenter,  hold SELECT 1.5 s = calibrate gyro
@@ -18,11 +21,14 @@
  *    Scheme 3 ALT-TOUCH   : touch LEFT half = left hand, RIGHT half = right hand
  *    L / ZL = left hand up / down     R / ZR = right hand up / down
  *    L + ZL together ..... left hand GRABS  (R + ZR together = right hand grabs)
- *    A (hold) ............ both hands grab.  Grab = hang on a surface, or (monster) grab a runner
+ *    A (hold) ............ both hands grab.  Grab = hang on a surface, or (monster) hold a runner
  *    B ................... respawn      START ... exit
- *    Touch screen ........ settings menu (in touch schemes tap [SETTINGS] / [CLOSE])
+ *    Touch screen ........ settings menu (in touch schemes tap SETTINGS / CLOSE)
  *
  *  WORLD UNITS: 1.0 = 1 metre.  +Y is up.  Yaw 0 looks toward -Z.
+ *
+ *  If the on-screen text ever looks upside-down on the top screen, change
+ *  TEXT_FLIP_V below from 0 to 1 (and back if that makes it worse).
  * =========================================================================== */
 
 #include <3ds.h>
@@ -54,6 +60,8 @@ extern const u32 vshader_shbin_size;
 #define SAVE_PATH "sdmc:/gt3ds_save.bin"
 #endif
 
+#define TEXT_FLIP_V 0
+
 /* ---------------------------------------------------------------------------
  *  TUNING CONSTANTS  (safe to play with)
  * ------------------------------------------------------------------------- */
@@ -73,16 +81,15 @@ extern const u32 vshader_shbin_size;
 #define ARM_GATE           0.012f   /* stick changes smaller than this are ignored */
 #define Y_RATE             8.0f     /* shoulder-trigger rate (axis units/s)  */
 #define READY_Y            0.15f    /* AUTO-RESET: "ready" hand height       */
-#define MAX_BODY_SPEED     14.0f    /* hard speed cap for the player         */
+#define MAX_BODY_SPEED     14.0f    /* hard speed cap                        */
 #define PUSH_TOLERANCE     0.15f    /* hand counts as pushing if v.n <= this */
 #define LAUNCH_SMOOTH      0.5f     /* take-off velocity smoothing (0..1)    */
-#define BODY_FLOOR_FRICTION 2.0f    /* 1/s, body resting on a surface (lower = glidier) */
+#define BODY_FLOOR_FRICTION 2.0f    /* 1/s, body resting on a surface        */
 #define PLANTED_FRICTION   1.5f     /* 1/s, hand dragging a surface (free)   */
 #define SUPPORT_NY         0.5f     /* surfaces this flat can hold you up    */
-#define WALL_DRAG          0.35f    /* per-frame drag from one wall contact (stickiness) */
-#define WALL_BOUNCE        0.25f    /* how hard a wall slap pushes you away (0..1)      */
+#define WALL_DRAG          0.35f    /* per-frame drag from one wall contact  */
+#define WALL_BOUNCE        0.25f    /* how hard a wall slap pushes you away  */
 #define ELBOW_R            0.055f   /* drawn elbow joint radius              */
-
 
 #define GYRO_RAW_PER_DPS   14.375f
 #define GYRO_DEADZONE_DPS  1.0f
@@ -97,6 +104,7 @@ extern const u32 vshader_shbin_size;
 #define STEREO_FOCAL       1.2f     /* zero-parallax distance (metres)       */
 
 #define SKY_COLOR          0x2A2410FF   /* only visible if something goes wrong */
+#define UI_BG_COLOR        0x0E0C08FF
 #define DISPLAY_TRANSFER_FLAGS \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
 	GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
@@ -131,6 +139,12 @@ static inline V3 v3clamp(V3 a, float maxLen)
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static inline float signf(float v) { return v < 0.0f ? -1.0f : 1.0f; }
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline float wrap_pi(float a)
+{
+	while (a > PI_F) a -= 2.0f * PI_F;
+	while (a < -PI_F) a += 2.0f * PI_F;
+	return a;
+}
 
 static M4 m4_mul(const M4 *a, const M4 *b)
 {
@@ -199,16 +213,18 @@ static M4 make_view(V3 eye, float yaw, float pitch)
 	return m;
 }
 
-/* Rotate a vector from the player's yaw-only frame (x right, y up, z forward)
- * into world axes. Hands and shoulders live in this frame. */
+/* Rotate a vector from a yaw-only frame (x right, y up, z forward) into world axes. */
 static V3 yaw_rot(V3 l, float yaw)
 {
 	float c = cosf(yaw), s = sinf(yaw);
 	return v3(l.x * c - l.z * s, l.y, -l.x * s - l.z * c);
 }
 
+/* the opposite: world vector -> yaw frame (this rotation is its own inverse) */
+static V3 yaw_unrot(V3 w, float yaw) { return yaw_rot(w, yaw); }
+
 /* ---------------------------------------------------------------------------
- *  Settings (edited from the bottom-screen GUI, saved to the SD card)
+ *  Settings (edited from the bottom-screen menu, saved to the SD card)
  * ------------------------------------------------------------------------- */
 enum { SCHEME_DUAL, SCHEME_PADTOUCH, SCHEME_ALTTOUCH, NUM_SCHEMES };
 enum { DPAD_SMOOTH, DPAD_SNAP45, DPAD_SNAP90 };
@@ -277,35 +293,35 @@ static void save_game(void)
 	for (int i = 0; i < SAVE_FIELDS; i++) s.v[i] = (u32)*setting_slot(i);
 	s.check = save_check(&s);
 	FILE *f = fopen(SAVE_PATH, "wb");
-	if (!f) { snprintf(g_saveStatus, sizeof(g_saveStatus), "SAVE: NO SD CARD"); return; }
+	if (!f) { snprintf(g_saveStatus, sizeof(g_saveStatus), "NO SD CARD"); return; }
 	size_t n = fwrite(&s, sizeof(s), 1, f);
 	fclose(f);
-	snprintf(g_saveStatus, sizeof(g_saveStatus), n == 1 ? "SAVE: OK" : "SAVE: WRITE FAILED");
+	snprintf(g_saveStatus, sizeof(g_saveStatus), n == 1 ? "SAVED" : "SAVE FAILED");
 	g_saveDirty = false;
 }
 
 static void load_game(void)
 {
 	FILE *f = fopen(SAVE_PATH, "rb");
-	if (!f) { snprintf(g_saveStatus, sizeof(g_saveStatus), "SAVE: NEW FILE"); return; }
+	if (!f) { snprintf(g_saveStatus, sizeof(g_saveStatus), "NEW SAVE"); return; }
 	SaveFile s;
 	size_t n = fread(&s, sizeof(s), 1, f);
 	fclose(f);
 	if (n != 1 || s.magic != SAVE_MAGIC || s.version != SAVE_VERSION || s.check != save_check(&s)) {
-		snprintf(g_saveStatus, sizeof(g_saveStatus), "SAVE: BAD FILE (IGNORED)");
+		snprintf(g_saveStatus, sizeof(g_saveStatus), "BAD SAVE IGNORED");
 		return;
 	}
 	for (int i = 0; i < SAVE_FIELDS; i++)
 		if (s.v[i] <= (u32)k_setMax[i]) *setting_slot(i) = (int)s.v[i];
-	snprintf(g_saveStatus, sizeof(g_saveStatus), "SAVE: LOADED");
+	snprintf(g_saveStatus, sizeof(g_saveStatus), "SETTINGS LOADED");
 }
 
 /* ---------------------------------------------------------------------------
- *  Procedural textures (8x8 Morton-swizzled RGBA8)
+ *  Procedural textures (RGBA8, Morton-swizzled).  Sizes are 64x64 or smaller.
  * ------------------------------------------------------------------------- */
 enum {
-	T_CARPET, T_WALL, T_CEIL, T_WHITE, T_SHADOW,
-	T_FUR0,                      /* 6 hand-fur skins   */
+	T_CARPET, T_WALL, T_WALL2, T_CONC, T_CEIL, T_WHITE, T_SHADOW, T_FONT,
+	T_FUR0,                      /* 6 fur skins   */
 	NUM_TEX = T_FUR0 + 6
 };
 
@@ -325,7 +341,7 @@ static u32 rgba_a(int r, int g, int b, int a)
 }
 static u32 rgba(int r, int g, int b) { return rgba_a(r, g, b, 255); }
 
-static void gen_carpet(void)         /* 64x64: damp yellow-brown carpet */
+static void gen_carpet(void)         /* damp yellow-brown carpet */
 {
 	for (int y = 0; y < 64; y++)
 		for (int x = 0; x < 64; x++) {
@@ -337,7 +353,7 @@ static void gen_carpet(void)         /* 64x64: damp yellow-brown carpet */
 		}
 }
 
-static void gen_wallpaper(void)      /* 64x64: yellow striped backrooms wallpaper */
+static void gen_wallpaper(void)      /* yellow striped backrooms wallpaper */
 {
 	for (int y = 0; y < 64; y++)
 		for (int x = 0; x < 64; x++) {
@@ -350,7 +366,33 @@ static void gen_wallpaper(void)      /* 64x64: yellow striped backrooms wallpape
 		}
 }
 
-static void gen_ceiling(void)        /* 64x64: ceiling tiles, every other tile has a light panel */
+static void gen_wallpaper2(void)     /* upstairs: older, greener paper with a dark band */
+{
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			int n = noise_i(5);
+			int r = 186, g = 184, b = 112;
+			if (((x + y) / 8) & 1) { r -= 10; g -= 10; b -= 8; }
+			if (y >= 44) { r = 112; g = 98; b = 62; }
+			if (y == 43) { r = 70; g = 62; b = 40; }
+			if (((x * 5 + y * 11) % 89) < 2) { r -= 34; g -= 34; b -= 26; }
+			g_lin[y * 64 + x] = rgba(r + n, g + n, b + n);
+		}
+}
+
+static void gen_concrete(void)       /* stairs, slabs and blocks */
+{
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			int n = noise_i(8);
+			int r = 152 + n, g = 150 + n, b = 142 + n;
+			if ((x % 32) == 0 || (y % 32) == 0) { r -= 36; g -= 36; b -= 34; }
+			if ((rnd() % 23u) == 0) { r -= 20; g -= 20; b -= 20; }
+			g_lin[y * 64 + x] = rgba(r, g, b);
+		}
+}
+
+static void gen_ceiling(void)        /* ceiling tiles, every other tile has a light panel */
 {
 	for (int y = 0; y < 64; y++)
 		for (int x = 0; x < 64; x++) {
@@ -374,12 +416,12 @@ static void gen_shadow(void)         /* 32x32: soft black blob, alpha falls off 
 			float dx = ((float)x + 0.5f - 16.0f) / 16.0f, dy = ((float)y + 0.5f - 16.0f) / 16.0f;
 			float d = sqrtf(dx * dx + dy * dy);
 			float a = clampf(1.0f - d, 0.0f, 1.0f);
-			a = a * (2.0f - a);                          /* smooth-ish falloff */
+			a = a * (2.0f - a);
 			g_lin[y * 32 + x] = rgba_a(0, 0, 0, (int)(a * 200.0f));
 		}
 }
 
-static const char *k_furNames[6] = { "Monke Brown", "Lava Orange", "Ice Blue", "Gold", "Neon Green", "Ghost White" };
+static const char *k_furNames[6] = { "MONKE BROWN", "LAVA ORANGE", "ICE BLUE", "GOLD", "NEON GREEN", "GHOST WHITE" };
 static const int k_furColors[6][3] = {
 	{ 122, 78, 44 }, { 235, 92, 24 }, { 120, 200, 240 }, { 232, 184, 48 }, { 60, 235, 80 }, { 236, 240, 246 }
 };
@@ -392,9 +434,91 @@ static void gen_fur(int skin)        /* 32x32: fur strands in the chosen colour 
 			int d = noise_i(9);
 			if (((x * 2 + y * 3) % 9) < 2) d -= 38;
 			if (((x + y * 5) % 13) == 0)   d += 30;
-			if (y < 3) d -= 28;      /* darker cuff line along one edge */
+			if (y < 3) d -= 28;
 			g_lin[y * 32 + x] = rgba(c[0] + d, c[1] + d, c[2] + d);
 		}
+}
+
+/* ---- 5x7 pixel font.  Cell 0 = solid block, cell 1 = blank, then k_fontChars. ---- */
+static const char k_fontChars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?.,:-+/%'()<>=*#[]";
+static const u8 k_font[][7] = {
+	{ 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, /* A */
+	{ 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E }, /* B */
+	{ 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E }, /* C */
+	{ 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E }, /* D */
+	{ 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F }, /* E */
+	{ 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 }, /* F */
+	{ 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E }, /* G */
+	{ 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, /* H */
+	{ 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E }, /* I */
+	{ 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C }, /* J */
+	{ 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 }, /* K */
+	{ 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F }, /* L */
+	{ 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 }, /* M */
+	{ 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 }, /* N */
+	{ 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, /* O */
+	{ 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 }, /* P */
+	{ 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D }, /* Q */
+	{ 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 }, /* R */
+	{ 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E }, /* S */
+	{ 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 }, /* T */
+	{ 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, /* U */
+	{ 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 }, /* V */
+	{ 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 }, /* W */
+	{ 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 }, /* X */
+	{ 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 }, /* Y */
+	{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F }, /* Z */
+	{ 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E }, /* 0 */
+	{ 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E }, /* 1 */
+	{ 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F }, /* 2 */
+	{ 0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E }, /* 3 */
+	{ 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 }, /* 4 */
+	{ 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E }, /* 5 */
+	{ 0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E }, /* 6 */
+	{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 }, /* 7 */
+	{ 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E }, /* 8 */
+	{ 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E }, /* 9 */
+	{ 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 }, /* ! */
+	{ 0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04 }, /* ? */
+	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C }, /* . */
+	{ 0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08 }, /* , */
+	{ 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 }, /* : */
+	{ 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 }, /* - */
+	{ 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 }, /* + */
+	{ 0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10 }, /* / */
+	{ 0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13 }, /* % */
+	{ 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00 }, /* ' */
+	{ 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 }, /* ( */
+	{ 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 }, /* ) */
+	{ 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 }, /* < */
+	{ 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 }, /* > */
+	{ 0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00 }, /* = */
+	{ 0x00, 0x15, 0x0E, 0x1F, 0x0E, 0x15, 0x00 }, /* * */
+	{ 0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00 }, /* # */
+	{ 0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E }, /* [ */
+	{ 0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E }, /* ] */
+};
+
+static int font_cell(char c)
+{
+	if (c == ' ') return 1;
+	if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+	const char *p = strchr(k_fontChars, c);
+	if (!p || c == 0) p = strchr(k_fontChars, '?');
+	return (int)(p - k_fontChars) + 2;
+}
+
+static void gen_font(void)           /* 64x64 atlas: 8x8 cells, 8 per row */
+{
+	for (int i = 0; i < 64 * 64; i++) g_lin[i] = rgba_a(255, 255, 255, 0);
+	for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) g_lin[y * 64 + x] = rgba(255, 255, 255);   /* cell 0 */
+	int n = (int)strlen(k_fontChars);
+	for (int i = 0; i < n; i++) {
+		int cell = i + 2, ox = (cell % 8) * 8, oy = (cell / 8) * 8;
+		for (int y = 0; y < 7; y++)
+			for (int x = 0; x < 5; x++)
+				if (k_font[i][y] & (1u << (4 - x))) g_lin[(oy + y) * 64 + ox + x] = rgba(255, 255, 255);
+	}
 }
 
 /* Morton (Z-order) index inside one 8x8 tile */
@@ -427,7 +551,7 @@ static bool upload_texture(int idx, int w, int h, bool smooth)
 		C3D_TexSetFilter(t, GPU_LINEAR, GPU_LINEAR);
 		C3D_TexSetWrap(t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 	} else {
-		C3D_TexSetFilter(t, GPU_NEAREST, GPU_LINEAR);
+		C3D_TexSetFilter(t, GPU_NEAREST, idx == T_FONT ? GPU_NEAREST : GPU_LINEAR);
 		C3D_TexSetWrap(t, GPU_REPEAT, GPU_REPEAT);
 	}
 	return true;
@@ -436,32 +560,111 @@ static bool upload_texture(int idx, int w, int h, bool smooth)
 static bool build_textures(void)
 {
 	bool ok = true;
-	gen_carpet();                                              ok &= upload_texture(T_CARPET, 64, 64, false);
-	gen_wallpaper();                                           ok &= upload_texture(T_WALL, 64, 64, false);
-	gen_ceiling();                                             ok &= upload_texture(T_CEIL, 64, 64, false);
-	gen_white();                                               ok &= upload_texture(T_WHITE, 8, 8, false);
-	gen_shadow();                                              ok &= upload_texture(T_SHADOW, 32, 32, true);
-	for (int i = 0; i < 6; i++) { gen_fur(i);                  ok &= upload_texture(T_FUR0 + i, 32, 32, false); }
+	gen_carpet();     ok &= upload_texture(T_CARPET, 64, 64, false);
+	gen_wallpaper();  ok &= upload_texture(T_WALL, 64, 64, false);
+	gen_wallpaper2(); ok &= upload_texture(T_WALL2, 64, 64, false);
+	gen_concrete();   ok &= upload_texture(T_CONC, 64, 64, false);
+	gen_ceiling();    ok &= upload_texture(T_CEIL, 64, 64, false);
+	gen_white();      ok &= upload_texture(T_WHITE, 8, 8, false);
+	gen_shadow();     ok &= upload_texture(T_SHADOW, 32, 32, true);
+	gen_font();       ok &= upload_texture(T_FONT, 64, 64, false);
+	for (int i = 0; i < 6; i++) { gen_fur(i); ok &= upload_texture(T_FUR0 + i, 32, 32, false); }
 	return ok;
 }
 
 /* ---------------------------------------------------------------------------
- *  Level: solid boxes (optionally tilted about the X axis -> the ramp)
+ *  Level.  Three storeys of 12 x 12 cells (3 m each), described by ASCII maps:
+ *     '#' wall   '.' floor   ' ' void (no floor: open to the level below)
+ *     'p' pillar 'b' block   'n' crawl hole through a wall (1.1 m tall tunnel)
+ *  Ramps (two of them) connect the storeys.  Everything becomes solid boxes
+ *  (the ramps are boxes tilted about the X axis).
  * ------------------------------------------------------------------------- */
+#define NUM_LVL   3
+#define LVL_H     3.6f                 /* floor to floor                    */
+#define SLAB      0.3f                 /* floor slab thickness              */
+#define AIR_H     (LVL_H - SLAB)       /* free height inside a storey       */
+#define MAP_W     12
+#define MAP_H     12
+#define NCELL     (MAP_W * MAP_H)
+#define NNODE     (NUM_LVL * NCELL)
+#define CELL      3.0f
+#define HOLE_H    1.15f                /* crawl hole height                 */
+#define HOLE_W    1.2f                 /* crawl hole width                  */
+
+static const char *k_lvl[NUM_LVL][MAP_H] = {
+	{ /* ground floor */
+		"############",
+		"#....#.....#",
+		"#.##.#.b...#",
+		"#.#.....##.#",
+		"#.#.....#..#",
+		"#.n.....#.##",
+		"#.#.....n..#",
+		"#.#.....#.##",
+		"#.#...p.#..#",
+		"#...nn..#.##",
+		"#.#.p.#...##",
+		"############",
+	},
+	{ /* first floor: balcony ring, bridge, east room */
+		"############",
+		"######     #",
+		"######     #",
+		"############",
+		"####....####",
+		"####   ....#",
+		"####   .#..#",
+		"####....#..#",
+		"#########..#",
+		"############",
+		"############",
+		"############",
+	},
+	{ /* second floor: the tower */
+		"############",
+		"############",
+		"############",
+		"#########..#",
+		"####    #..#",
+		"####    ## #",
+		"####    ## #",
+		"####    ####",
+		"############",
+		"############",
+		"############",
+		"############",
+	}
+};
+
+/* a ramp climbs 3 cells along Z: cells A,B,C on level lvl, exit cell D on lvl+1.
+ * dz = -1 climbs toward -Z (north), +1 toward +Z. */
+typedef struct { int lvl, cx, czA, dz; } RampDef;
+#define NUM_RAMPS 2
+static const RampDef k_ramps[NUM_RAMPS] = { { 0, 4, 7, -1 }, { 1, 10, 7, -1 } };
+
+static char map_ch(int L, int cx, int cz)
+{
+	if (L < 0 || L >= NUM_LVL || cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return '#';
+	return k_lvl[L][cz][cx];
+}
+static float lvl_y(int L)     { return (float)L * LVL_H; }
+static float cell_x(float cx) { return (cx - (float)MAP_W * 0.5f + 0.5f) * CELL; }
+static float cell_z(float cz) { return (cz - (float)MAP_H * 0.5f + 0.5f) * CELL; }
+
 typedef struct {
 	V3    c;          /* centre                                   */
 	V3    h;          /* half extents (local)                     */
 	float cs, sn;     /* cos / sin of the X-axis tilt             */
-	int   tex;
+	int   tex, tTop, tBot;   /* side / top / bottom texture (-1 = side texture) */
 	float tile;       /* metres per texture repeat                */
 	float br;         /* bounding-sphere radius (quick reject)    */
 } Solid;
 
-#define MAX_SOLIDS 96
+#define MAX_SOLIDS 200
 static Solid g_solids[MAX_SOLIDS];
 static int   g_nSolids;
 
-static void add_solid(int tex, float cx, float cy, float cz,
+static void add_solid(int tex, int tTop, int tBot, float cx, float cy, float cz,
                       float hx, float hy, float hz, float angle, float tile)
 {
 	if (g_nSolids >= MAX_SOLIDS) return;
@@ -470,76 +673,100 @@ static void add_solid(int tex, float cx, float cy, float cz,
 	s->h = v3(hx, hy, hz);
 	s->cs = cosf(angle);
 	s->sn = sinf(angle);
-	s->tex = tex;
+	s->tex = tex; s->tTop = tTop; s->tBot = tBot;
 	s->tile = tile;
 	s->br = sqrtf(hx * hx + hy * hy + hz * hz);
 }
 
-/* ---- the backrooms maze: 12 x 12 cells of 3 m ('#' wall, '.' open, 'p' pillar) ---- */
-#define MAP_W   12
-#define MAP_H   12
-#define NCELL   (MAP_W * MAP_H)
-#define CELL    3.0f
-#define CEIL_H  3.2f
-static const char *k_map[MAP_H] = {
-	"############",
-	"#....#.....#",
-	"#.##.#.###.#",
-	"#.#..p..#..#",
-	"#.#.###.#.##",
-	"#...#...#..#",
-	"###.#.###.##",
-	"#.....#....#",
-	"#.###.#.##.#",
-	"#.#p..p..#.#",
-	"#...##...#.#",
-	"############"
-};
-
-static bool cell_open(int cx, int cz)
+/* greedy rectangle merge of a cell mask -> few big boxes */
+static void merge_rects(bool m[MAP_H][MAP_W], int L, int kind)
 {
-	if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return false;
-	return k_map[cz][cx] != '#';
-}
-
-static V3 cell_center(int c)
-{
-	int cx = c % MAP_W, cz = c / MAP_W;
-	return v3(((float)cx - (float)MAP_W * 0.5f + 0.5f) * CELL, 0.0f, ((float)cz - (float)MAP_H * 0.5f + 0.5f) * CELL);
-}
-
-static int pos_cell(V3 p)
-{
-	int cx = (int)floorf(p.x / CELL + (float)MAP_W * 0.5f);
-	int cz = (int)floorf(p.z / CELL + (float)MAP_H * 0.5f);
-	cx = clampi(cx, 0, MAP_W - 1); cz = clampi(cz, 0, MAP_H - 1);
-	return cz * MAP_W + cx;
+	static bool done[MAP_H][MAP_W];
+	memset(done, 0, sizeof(done));
+	for (int cz = 0; cz < MAP_H; cz++)
+		for (int cx = 0; cx < MAP_W; cx++) {
+			if (!m[cz][cx] || done[cz][cx]) continue;
+			int w = 1, h = 1;
+			while (cx + w < MAP_W && m[cz][cx + w] && !done[cz][cx + w]) w++;
+			for (;;) {
+				if (cz + h >= MAP_H) break;
+				bool ok = true;
+				for (int i = 0; i < w; i++) if (!m[cz + h][cx + i] || done[cz + h][cx + i]) ok = false;
+				if (!ok) break;
+				h++;
+			}
+			for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) done[cz + j][cx + i] = true;
+			float px = cell_x((float)cx + (float)(w - 1) * 0.5f), pz = cell_z((float)cz + (float)(h - 1) * 0.5f);
+			float hx = (float)w * CELL * 0.5f, hz = (float)h * CELL * 0.5f;
+			float yL = lvl_y(L);
+			if (kind == 0) {                                   /* wall block */
+				float yb = (L == 0) ? 0.0f : yL - SLAB, yt = yL + AIR_H;
+				add_solid(L == 0 ? T_WALL : T_WALL2, T_CEIL, T_CEIL, px, (yb + yt) * 0.5f, pz, hx, (yt - yb) * 0.5f, hz, 0.0f, 2.0f);
+			} else {                                           /* floor slab */
+				add_solid(T_CONC, T_CARPET, T_CEIL, px, yL - SLAB * 0.5f, pz, hx, SLAB * 0.5f, hz, 0.0f, 2.0f);
+			}
+		}
 }
 
 static void build_level(void)
 {
+	static bool mask[MAP_H][MAP_W];
 	g_nSolids = 0;
 	float W = (float)MAP_W * CELL, Hh = (float)MAP_H * CELL;
-	add_solid(T_CARPET, 0.0f, -0.5f, 0.0f, W * 0.5f + 1.0f, 0.5f, Hh * 0.5f + 1.0f, 0.0f, 2.0f);                    /* floor   */
-	add_solid(T_CEIL, 0.0f, CEIL_H + 0.5f, 0.0f, W * 0.5f + 1.0f, 0.5f, Hh * 0.5f + 1.0f, 0.0f, 2.0f);              /* ceiling */
-	for (int cz = 0; cz < MAP_H; cz++) {                       /* walls: merge runs of '#' along X */
-		int cx = 0;
-		while (cx < MAP_W) {
-			if (k_map[cz][cx] != '#') { cx++; continue; }
-			int run = 1;
-			while (cx + run < MAP_W && k_map[cz][cx + run] == '#') run++;
-			V3 c0 = cell_center(cz * MAP_W + cx);
-			add_solid(T_WALL, c0.x + (float)(run - 1) * CELL * 0.5f, CEIL_H * 0.5f, c0.z,
-			          (float)run * CELL * 0.5f, CEIL_H * 0.5f, CELL * 0.5f, 0.0f, 2.0f);
-			cx += run;
+	add_solid(T_CONC, T_CARPET, T_CONC, 0.0f, -0.5f, 0.0f, W * 0.5f + 1.0f, 0.5f, Hh * 0.5f + 1.0f, 0.0f, 2.0f);   /* floor */
+	float topY = lvl_y(NUM_LVL - 1) + AIR_H;
+	add_solid(T_CONC, T_CONC, T_CEIL, 0.0f, topY + 0.3f, 0.0f, W * 0.5f + 1.0f, 0.3f, Hh * 0.5f + 1.0f, 0.0f, 2.0f); /* top cap */
+
+	for (int L = 0; L < NUM_LVL; L++) {
+		for (int cz = 0; cz < MAP_H; cz++) for (int cx = 0; cx < MAP_W; cx++) mask[cz][cx] = (map_ch(L, cx, cz) == '#');
+		merge_rects(mask, L, 0);
+		if (L > 0) {
+			for (int cz = 0; cz < MAP_H; cz++)
+				for (int cx = 0; cx < MAP_W; cx++) {
+					char ch = map_ch(L, cx, cz);
+					mask[cz][cx] = (ch != '#' && ch != ' ');
+				}
+			merge_rects(mask, L, 1);
 		}
-	}
-	for (int cz = 0; cz < MAP_H; cz++)                         /* pillars */
-		for (int cx = 0; cx < MAP_W; cx++)
-			if (k_map[cz][cx] == 'p') {
-				V3 c = cell_center(cz * MAP_W + cx);
-				add_solid(T_WALL, c.x + 0.9f, CEIL_H * 0.5f, c.z + 0.9f, 0.35f, CEIL_H * 0.5f, 0.35f, 0.0f, 1.5f);
+		float yL = lvl_y(L);
+		int wallTex = (L == 0) ? T_WALL : T_WALL2;
+		for (int cz = 0; cz < MAP_H; cz++)
+			for (int cx = 0; cx < MAP_W; cx++) {
+				char ch = map_ch(L, cx, cz);
+				float px = cell_x((float)cx), pz = cell_z((float)cz);
+				if (ch == 'p') {
+					add_solid(wallTex, T_CEIL, T_CEIL, px + 0.9f, yL + AIR_H * 0.5f, pz + 0.9f, 0.35f, AIR_H * 0.5f, 0.35f, 0.0f, 1.5f);
+				} else if (ch == 'b') {
+					add_solid(T_CONC, -1, -1, px, yL + 0.6f, pz, 0.8f, 0.6f, 0.8f, 0.0f, 1.5f);
+				} else if (ch == 'n') {                        /* wall with a small tunnel through it */
+					bool alongX = (map_ch(L, cx - 1, cz) != '#' && map_ch(L, cx + 1, cz) != '#');
+					float hh = CELL * 0.5f, hw = HOLE_W * 0.5f, sideW = (hh - hw) * 0.5f;
+					float topH = (AIR_H - HOLE_H) * 0.5f;
+					add_solid(wallTex, T_CEIL, T_CEIL, px, yL + HOLE_H + topH, pz, hh, topH, hh, 0.0f, 2.0f);
+					if (alongX) {
+						add_solid(wallTex, T_CEIL, T_CEIL, px, yL + HOLE_H * 0.5f, pz - hw - sideW, hh, HOLE_H * 0.5f, sideW, 0.0f, 2.0f);
+						add_solid(wallTex, T_CEIL, T_CEIL, px, yL + HOLE_H * 0.5f, pz + hw + sideW, hh, HOLE_H * 0.5f, sideW, 0.0f, 2.0f);
+					} else {
+						add_solid(wallTex, T_CEIL, T_CEIL, px - hw - sideW, yL + HOLE_H * 0.5f, pz, sideW, HOLE_H * 0.5f, hh, 0.0f, 2.0f);
+						add_solid(wallTex, T_CEIL, T_CEIL, px + hw + sideW, yL + HOLE_H * 0.5f, pz, sideW, HOLE_H * 0.5f, hh, 0.0f, 2.0f);
+					}
+				}
 			}
+	}
+
+	for (int r = 0; r < NUM_RAMPS; r++) {                      /* ramps: tilted planks */
+		const RampDef *rp = &k_ramps[r];
+		float run = 3.0f * CELL, rise = LVL_H;
+		float ang = atanf(rise / run) * (rp->dz < 0 ? 1.0f : -1.0f);
+		float cs = cosf(ang), sn = sinf(ang);
+		float hy = 0.25f, hz = 0.5f * sqrtf(run * run + rise * rise);
+		float z0 = cell_z((float)rp->czA) - (float)rp->dz * CELL * 0.5f;
+		float zm = z0 + (float)rp->dz * run * 0.5f;
+		V3 n = v3(0.0f, cs, sn);
+		V3 mid = v3(cell_x((float)rp->cx), lvl_y(rp->lvl) + rise * 0.5f, zm);
+		V3 c = v3sub(mid, v3mul(n, hy));
+		add_solid(T_CONC, -1, -1, c.x, c.y, c.z, CELL * 0.5f, hy, hz, ang, 2.0f);
+	}
 }
 
 /* local -> world rotation about X (and its inverse), used by solids */
@@ -597,6 +824,20 @@ static bool resolve_sphere(V3 *p, float r, V3 *nOut)
 	return hit;
 }
 
+/* Is there clear air all along the straight line a -> b?  (3D, solid based) */
+static bool los(V3 a, V3 b)
+{
+	V3 d = v3sub(b, a);
+	int n = (int)(v3len(d) / 0.25f) + 1;
+	for (int i = 1; i < n; i++) {
+		V3 p = v3add(a, v3mul(d, (float)i / (float)n)), nn;
+		float pen;
+		for (int k = 0; k < g_nSolids; k++)
+			if (sphere_vs_solid(&g_solids[k], p, 0.04f, &nn, &pen)) return false;
+	}
+	return true;
+}
+
 /* Highest top surface directly below p (used for drop shadows). */
 static bool ground_below(V3 p, float *outY, V3 *outN)
 {
@@ -619,16 +860,149 @@ static bool ground_below(V3 p, float *outY, V3 *outN)
 }
 
 /* ---------------------------------------------------------------------------
- *  Geometry -> one vertex buffer in linear memory
+ *  Navigation graph for the bots: one node per walkable cell per storey.
+ *  Ramp cells only connect along the ramp, the ramp top links to the next storey.
+ * ------------------------------------------------------------------------- */
+static short g_adj[NNODE][5];
+static unsigned char g_nadj[NNODE];
+static float g_nodeY[NNODE];
+static bool  g_nodeOK[NNODE], g_nodeRamp[NNODE], g_nodeReach[NNODE];
+
+static int  node_id(int L, int cx, int cz) { return L * NCELL + cz * MAP_W + cx; }
+static V3   node_pos(int n)
+{
+	int c = n % NCELL;
+	return v3(cell_x((float)(c % MAP_W)), g_nodeY[n], cell_z((float)(c / MAP_W)));
+}
+
+static void add_edge(int a, int b)
+{
+	if (a < 0 || b < 0 || a >= NNODE || b >= NNODE || !g_nodeOK[a] || !g_nodeOK[b]) return;
+	for (int i = 0; i < g_nadj[a]; i++) if (g_adj[a][i] == b) return;
+	if (g_nadj[a] < 5 && g_nadj[b] < 5) {
+		g_adj[a][g_nadj[a]++] = (short)b;
+		g_adj[b][g_nadj[b]++] = (short)a;
+	}
+}
+
+static void bfs(int from, int *dist)
+{
+	static int q[NNODE];
+	for (int i = 0; i < NNODE; i++) dist[i] = 9999;
+	int qh = 0, qt = 0;
+	dist[from] = 0; q[qt++] = from;
+	while (qh < qt) {
+		int c = q[qh++];
+		for (int k = 0; k < g_nadj[c]; k++) {
+			int n = g_adj[c][k];
+			if (dist[n] > dist[c] + 1) { dist[n] = dist[c] + 1; q[qt++] = n; }
+		}
+	}
+}
+
+static int step_down(int from, const int *dist)
+{
+	int best = from;
+	for (int k = 0; k < g_nadj[from]; k++) {
+		int n = g_adj[from][k];
+		if (dist[n] < dist[best]) best = n;
+	}
+	return best;
+}
+
+static void build_nav(void)
+{
+	memset(g_nadj, 0, sizeof(g_nadj));
+	memset(g_nodeRamp, 0, sizeof(g_nodeRamp));
+	for (int L = 0; L < NUM_LVL; L++)
+		for (int cz = 0; cz < MAP_H; cz++)
+			for (int cx = 0; cx < MAP_W; cx++) {
+				int n = node_id(L, cx, cz);
+				char ch = map_ch(L, cx, cz);
+				g_nodeOK[n] = (ch == '.' || ch == 'p');
+				g_nodeY[n] = lvl_y(L);
+			}
+	for (int r = 0; r < NUM_RAMPS; r++)
+		for (int i = 0; i < 3; i++) {
+			const RampDef *rp = &k_ramps[r];
+			int n = node_id(rp->lvl, rp->cx, rp->czA + i * rp->dz);
+			g_nodeRamp[n] = true;
+			g_nodeY[n] = lvl_y(rp->lvl) + ((float)i + 0.5f) / 3.0f * LVL_H;
+		}
+	for (int L = 0; L < NUM_LVL; L++)
+		for (int cz = 0; cz < MAP_H; cz++)
+			for (int cx = 0; cx < MAP_W; cx++) {
+				int a = node_id(L, cx, cz);
+				if (!g_nodeOK[a] || g_nodeRamp[a]) continue;
+				if (cx + 1 < MAP_W) { int b = node_id(L, cx + 1, cz); if (!g_nodeRamp[b]) add_edge(a, b); }
+				if (cz + 1 < MAP_H) { int b = node_id(L, cx, cz + 1); if (!g_nodeRamp[b]) add_edge(a, b); }
+			}
+	for (int r = 0; r < NUM_RAMPS; r++) {
+		const RampDef *rp = &k_ramps[r];
+		int cell[3];
+		for (int i = 0; i < 3; i++) cell[i] = node_id(rp->lvl, rp->cx, rp->czA + i * rp->dz);
+		add_edge(node_id(rp->lvl, rp->cx, rp->czA - rp->dz), cell[0]);
+		add_edge(cell[0], cell[1]);
+		add_edge(cell[1], cell[2]);
+		add_edge(cell[2], node_id(rp->lvl + 1, rp->cx, rp->czA + 3 * rp->dz));
+	}
+	static int dist[NNODE];
+	int start = node_id(0, 5, 5);
+	bfs(start, dist);
+	for (int n = 0; n < NNODE; n++) g_nodeReach[n] = g_nodeOK[n] && dist[n] < 9999;
+}
+
+/* the walkable node a position belongs to (nearest by floor height in its cell) */
+static int node_of(V3 p)
+{
+	int cx = clampi((int)floorf(p.x / CELL + (float)MAP_W * 0.5f), 0, MAP_W - 1);
+	int cz = clampi((int)floorf(p.z / CELL + (float)MAP_H * 0.5f), 0, MAP_H - 1);
+	float feet = p.y - 0.65f;
+	for (int ring = 0; ring < 3; ring++) {
+		int best = -1;
+		float bd = 1e9f;
+		for (int dz = -ring; dz <= ring; dz++)
+			for (int dx = -ring; dx <= ring; dx++) {
+				if (ring > 0 && abs(dx) != ring && abs(dz) != ring) continue;
+				int x = cx + dx, z = cz + dz;
+				if (x < 0 || z < 0 || x >= MAP_W || z >= MAP_H) continue;
+				for (int L = 0; L < NUM_LVL; L++) {
+					int n = node_id(L, x, z);
+					if (!g_nodeReach[n]) continue;
+					float dy = feet - g_nodeY[n];
+					float d = (float)(dx * dx + dz * dz) * 9.0f + dy * dy;
+					if (d < bd) { bd = d; best = n; }
+				}
+			}
+		if (best >= 0) return best;
+	}
+	return node_id(0, 5, 5);
+}
+
+static int random_node(void)       /* walkable, reachable, not on a ramp */
+{
+	for (int t = 0; t < 600; t++) {
+		int n = rand() % NNODE;
+		if (g_nodeReach[n] && !g_nodeRamp[n]) return n;
+	}
+	return node_id(0, 5, 5);
+}
+
+/* ---------------------------------------------------------------------------
+ *  Geometry -> one vertex buffer in linear memory (static part + two dynamic
+ *  parts that are rewritten every frame: top-screen HUD and bottom-screen UI)
  * ------------------------------------------------------------------------- */
 typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 
-#define MAX_VERTS 4096
-static Vertex g_cpuVerts[MAX_VERTS];
+#define MAX_STATIC_VERTS 7600
+#define HUD_VERTS        3600
+#define UI_VERTS         4600
+static Vertex g_cpuVerts[MAX_STATIC_VERTS];
 static int    g_nVerts;
 static Vertex *g_vbo;
 static int    g_texStart[NUM_TEX], g_texCount[NUM_TEX];
 static int    g_cubeStart, g_quadStart, g_ringStart, g_sphereStart, g_sphereCount;
+static int    g_hudStart, g_uiStart;
 
 static float shade_for_normal(V3 n)
 {
@@ -640,17 +1014,28 @@ static float shade_for_normal(V3 n)
 static void push_quad(const Vertex q[4])
 {
 	static const int idx[6] = { 0, 1, 2, 0, 2, 3 };
-	if (g_nVerts + 6 > MAX_VERTS) return;
+	if (g_nVerts + 6 > MAX_STATIC_VERTS) return;
 	for (int i = 0; i < 6; i++) g_cpuVerts[g_nVerts++] = q[idx[i]];
 }
 
-/* One box. UVs follow world metres so patterns stay a constant size. */
-static void emit_box(V3 c, V3 hv, float cs, float sn, float tile, bool worldUV)
+static int face_tex(const Solid *s, int a, int sg)
+{
+	if (a == 1) {
+		int t = (sg > 0) ? s->tTop : s->tBot;
+		if (t >= 0) return t;
+	}
+	return s->tex;
+}
+
+/* One box.  UVs follow world metres so patterns stay a constant size.  When a
+ * solid is given only the faces that use texture onlyTex are written. */
+static void emit_box(V3 c, V3 hv, float cs, float sn, float tile, bool worldUV, const Solid *sol, int onlyTex)
 {
 	float h[3] = { hv.x, hv.y, hv.z };
 	float cen[3] = { c.x, c.y, c.z };
 	for (int a = 0; a < 3; a++) {
 		for (int sg = -1; sg <= 1; sg += 2) {
+			if (sol && face_tex(sol, a, sg) != onlyTex) continue;
 			int t1 = (a + 1) % 3, t2 = (a + 2) % 3;
 			float nl[3] = { 0, 0, 0 };
 			nl[a] = (float)sg;
@@ -686,7 +1071,7 @@ static Vertex mkv(float x, float y, float z, float u, float v, float a)
 	return r;
 }
 
-/* Unit sphere (diameter 1, centred): round hands and elbow joints */
+/* Unit sphere (diameter 1, centred): round hands, joints, bodies */
 static void emit_sphere(void)
 {
 	const int SEG = 12, RINGS = 8;
@@ -715,14 +1100,15 @@ static bool build_geometry(void)
 	g_nVerts = 0;
 	for (int t = 0; t < NUM_TEX; t++) {
 		g_texStart[t] = g_nVerts;
-		for (int i = 0; i < g_nSolids; i++)
-			if (g_solids[i].tex == t)
-				emit_box(g_solids[i].c, g_solids[i].h, g_solids[i].cs, g_solids[i].sn, g_solids[i].tile, true);
+		for (int i = 0; i < g_nSolids; i++) {
+			const Solid *s = &g_solids[i];
+			emit_box(s->c, s->h, s->cs, s->sn, s->tile, true, s, t);
+		}
 		g_texCount[t] = g_nVerts - g_texStart[t];
 	}
 	/* unit cube (side 1, centred) used for the arm segments */
 	g_cubeStart = g_nVerts;
-	emit_box(v3(0, 0, 0), v3(0.5f, 0.5f, 0.5f), 1.0f, 0.0f, 1.0f, false);
+	emit_box(v3(0, 0, 0), v3(0.5f, 0.5f, 0.5f), 1.0f, 0.0f, 1.0f, false, NULL, 0);
 
 	g_sphereStart = g_nVerts;
 	emit_sphere();
@@ -749,17 +1135,23 @@ static bool build_geometry(void)
 			push_quad(q);
 		}
 	}
+	if (g_nVerts >= MAX_STATIC_VERTS) return false;
 
-	size_t bytes = sizeof(Vertex) * (size_t)g_nVerts;
-	g_vbo = (Vertex *)linearAlloc(bytes);
+	g_hudStart = g_nVerts;
+	g_uiStart  = g_hudStart + HUD_VERTS;
+	size_t total = (size_t)(g_uiStart + UI_VERTS);
+	g_vbo = (Vertex *)linearAlloc(sizeof(Vertex) * total);
 	if (!g_vbo) return false;
-	memcpy(g_vbo, g_cpuVerts, bytes);
-	GSPGPU_FlushDataCache(g_vbo, (u32)bytes);
+	memset(g_vbo, 0, sizeof(Vertex) * total);
+	memcpy(g_vbo, g_cpuVerts, sizeof(Vertex) * (size_t)g_nVerts);
+	GSPGPU_FlushDataCache(g_vbo, (u32)(sizeof(Vertex) * total));
 	return true;
 }
 
 /* ---------------------------------------------------------------------------
- *  Game state
+ *  Actors: the player (index 0) and the bots (1..5) share one body.  Each has
+ *  two arms driven by a GameInput - for you it comes from the controls, for a
+ *  bot from a small virtual controller (see bot_think).  Same physics for all.
  * ------------------------------------------------------------------------- */
 typedef struct {
 	V3    L;            /* arm "controller" position, relative to shoulder, yaw frame */
@@ -772,25 +1164,45 @@ typedef struct {
 	V3    cmdHeld;      /* last accepted stick target (noise gate)                     */
 	V3    perp;         /* smoothed elbow bend direction                               */
 	V3    elbow;        /* elbow position (computed once per frame)                    */
-	int   heldBot;      /* monster: bot being held by this hand (-1 none)              */
-	float y;            /* vertical axis -1..1 from the shoulder triggers              */
+	int   held;         /* monster: actor held by this hand (-1 none)                  */
+	float y;            /* vertical axis -1..1                                         */
 	bool  contact;      /* hand overlaps a surface                                     */
 	bool  wasContact;
 	bool  pushing;      /* ... and is moving into / along it                           */
-	bool  grabbed;      /* locked onto a surface with A                                */
+	bool  grabbed;      /* locked onto a surface                                       */
 	bool  engaged, wasEngaged;   /* pushing || grabbed                                 */
 } Hand;
 
 typedef struct {
 	float sx[2], sz[2]; /* per hand: X (right +) and Z (forward +), -1..1 */
 	int   ydir[2];      /* per hand: +1 raise, -1 lower, 0 neutral        */
-	bool  grabA;        /* A held: both hands grab                         */
-	bool  grabH[2];     /* L+ZL (left) / R+ZR (right) held: that hand grabs */
+	float yset[2];      /* bots: absolute vertical target (when useY)     */
+	bool  useY;
+	bool  grabA;        /* both hands grab                                 */
+	bool  grabH[2];     /* that hand grabs                                 */
 } GameInput;
 
-static V3    g_pos, g_vel;
-static float g_yaw, g_pitch;               /* radians */
-static Hand  g_hand[2];
+#define NUM_BOTS    5
+#define NUM_ACTORS  (NUM_BOTS + 1)
+
+typedef struct {
+	V3    pos, vel;               /* body centre                                 */
+	float yaw, pitch;             /* radians                                     */
+	Hand  hand[2];
+	float reach, aspeed;          /* arm length / arm speed multipliers          */
+	bool  alive, monster, injured;
+	int   skin;
+	int   holder;                 /* monster actor holding me, or -1             */
+	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
+	/* bot brain */
+	float stun, think, phase, holdT, stuckT;
+	V3    stuckPos;
+	int   goal, target;
+	float climb;                  /* smoothed slope under the bot (rise per metre) */
+	int   dist[NNODE];            /* BFS distance field toward its goal          */
+} Actor;
+
+static Actor g_act[NUM_ACTORS];
 static M4    g_proj;
 
 /* effects / messages */
@@ -808,107 +1220,38 @@ static void set_msg(const char *s, int frames)
 	g_msgTimer = frames;
 }
 
-static float reach_now(void) { return ARM_REACH * st_reach(); }
-
-static V3 shoulder_pos(int h)
+static V3 shoulder_pos(const Actor *a, int h)
 {
 	V3 local = v3(h == 0 ? -SHOULDER_X : SHOULDER_X, SHOULDER_Y, 0.0f);
-	return v3add(g_pos, yaw_rot(local, g_yaw));
+	return v3add(a->pos, yaw_rot(local, a->yaw));
 }
 
-/* ---------------------------------------------------------------------------
- *  Bots, monster rounds, torn-apart pieces
- * ------------------------------------------------------------------------- */
-#define NUM_BOTS          5
-#define BOT_WANDER_SPEED  2.0f
-#define BOT_FLEE_SPEED    3.4f
-#define BOT_MONSTER_SPEED 3.7f
-#define FLEE_R            14.0f
+/* ---- rounds, monsters, torn-apart pieces ---- */
 #define MONSTER_GRAB_R    1.25f     /* monster reach: hand to victim centre   */
-#define INJURE_T          0.35f     /* seconds held before they are hurt      */
-#define RIP_T             0.85f     /* seconds held before they are ripped    */
-#define INTERMISSION_T    6.0f
+#define RIP_PULL          1.00f     /* hands must spread this much to rip     */
+#define RIP_MAX_SEP       1.85f     /* ... but never more than this spacing    */
+#define INTERMISSION_T    8.0f
 #define ROUND_T           75.0f
-#define ROUND_END_T       4.0f
+#define ROUND_END_T       5.0f
 #define MAX_GIBS          40
-
-typedef struct {
-	V3    p, dir;                 /* floor position, facing (unit, horizontal) */
-	int   goal;
-	int   dist[NCELL];            /* BFS distance field toward its goal        */
-	float think, walk, stun, stage;
-	int   skin, held;             /* held = player hand index, or -1           */
-	bool  alive, monster, injured;
-} Bot;
 
 typedef struct { V3 p, v; float r, life, ang, spin; int skin, shape; bool on; } Gib;
 
 enum { PH_INTERMISSION, PH_RUNNING, PH_END };
-static Bot   g_bot[NUM_BOTS];
 static Gib   g_gib[MAX_GIBS];
 static int   g_phase = PH_INTERMISSION, g_round = 0, g_monster = 0;    /* monster: 0 = you, 1..5 = bots */
-static float g_phaseT = 0.0f, g_caughtT = 0.0f, g_deadT = 0.0f;
-static bool  g_playerAlive = true, g_caught = false;
-static int   g_catcher = -1, g_wins = 0, g_losses = 0, g_spawnCell = 0;
+static float g_phaseT = 0.0f, g_deadT = 0.0f;
+static int   g_wins = 0, g_losses = 0, g_spawnNode = 0;
+static int   g_catcher = -1;               /* who tore the player apart */
+static int   g_dbgUnstick = 0;
 
 static float frand01(void) { return (float)(rand() & 0x7fff) / 32767.0f; }
-static bool  ent_monster(int e) { return e == g_monster; }
-static bool  ent_alive(int e)   { return e == 0 ? g_playerAlive : g_bot[e - 1].alive; }
-static V3    ent_pos(int e)     { return e == 0 ? g_pos : g_bot[e - 1].p; }
-static V3    ent_center(int e)  { return e == 0 ? g_pos : v3add(g_bot[e - 1].p, v3(0, 0.62f, 0)); }
 
-static void bfs(int from, int *dist)
+static int count_runners(void)
 {
-	static int q[NCELL];
-	static const int dx[4] = { 1, -1, 0, 0 }, dz[4] = { 0, 0, 1, -1 };
-	for (int i = 0; i < NCELL; i++) dist[i] = 9999;
-	int qh = 0, qt = 0;
-	dist[from] = 0; q[qt++] = from;
-	while (qh < qt) {
-		int c = q[qh++], cx = c % MAP_W, cz = c / MAP_W;
-		for (int k = 0; k < 4; k++) {
-			int nx = cx + dx[k], nz = cz + dz[k];
-			if (!cell_open(nx, nz)) continue;
-			int n = nz * MAP_W + nx;
-			if (dist[n] > dist[c] + 1) { dist[n] = dist[c] + 1; q[qt++] = n; }
-		}
-	}
-}
-
-static int step_down(int from, const int *dist)
-{
-	static const int dx[4] = { 1, -1, 0, 0 }, dz[4] = { 0, 0, 1, -1 };
-	int best = from, cx = from % MAP_W, cz = from / MAP_W;
-	for (int k = 0; k < 4; k++) {
-		int nx = cx + dx[k], nz = cz + dz[k];
-		if (!cell_open(nx, nz)) continue;
-		int n = nz * MAP_W + nx;
-		if (dist[n] < dist[best]) best = n;
-	}
-	return best;
-}
-
-static int random_open_cell(void)
-{
-	for (int t = 0; t < 400; t++) {
-		int c = rand() % NCELL;
-		if (cell_open(c % MAP_W, c / MAP_W)) return c;
-	}
-	return pos_cell(v3(0, 0, 0));
-}
-
-/* is there open floor all along the straight line a -> b (no wall in between)? */
-static bool los(V3 a, V3 b)
-{
-	V3 d = v3sub(b, a);
-	d.y = 0.0f;
-	int n = (int)(v3len(d) / 0.4f) + 1;
-	for (int i = 0; i <= n; i++) {
-		V3 p = v3add(a, v3mul(d, (float)i / (float)n));
-		int cx = (int)floorf(p.x / CELL + (float)MAP_W * 0.5f), cz = (int)floorf(p.z / CELL + (float)MAP_H * 0.5f);
-		if (!cell_open(cx, cz)) return false;
-	}
-	return true;
+	int n = 0;
+	for (int i = 0; i < NUM_ACTORS; i++) if (g_act[i].alive && !g_act[i].monster) n++;
+	return n;
 }
 
 static void spawn_gib(V3 p, V3 v, float r, int skin, int shape)
@@ -957,214 +1300,90 @@ static void gibs_update(void)
 	}
 }
 
-static void rip_bot(int bi, V3 away)
+/* ---- holding and ripping ---- */
+static void release_hand(Actor *m, int h)
 {
-	Bot *b = &g_bot[bi];
-	if (!b->alive) return;
-	rip_apart(v3add(b->p, v3(0, 0.62f, 0)), away, b->skin);
-	b->alive = false;
-	b->held = -1;
-	g_shake = fmaxf(g_shake, 0.6f);
-}
-
-static int count_runners(void)
-{
-	int n = (g_monster != 0 && g_playerAlive) ? 1 : 0;
-	for (int i = 0; i < NUM_BOTS; i++) if (g_bot[i].alive && !g_bot[i].monster) n++;
-	return n;
-}
-
-static void place_player(int cell)
-{
-	V3 c = cell_center(cell);
-	g_pos = v3(c.x, 0.6f, c.z);
-	g_vel = v3(0, 0, 0);
-	g_caught = false;
-	for (int h = 0; h < 2; h++) {
-		Hand *hd = &g_hand[h];
-		memset(hd, 0, sizeof(*hd));
-		hd->n = v3(0, 1, 0);
-		hd->heldBot = -1;
-		hd->y = g_set.autoReset ? READY_Y : 0.0f;
-		hd->H = shoulder_pos(h);
-		hd->anchor = hd->H;
+	Hand *hd = &m->hand[h];
+	int vi = hd->held;
+	if (vi < 0) return;
+	hd->held = -1;
+	Actor *v = &g_act[vi];
+	if (m->hand[0].held != vi && m->hand[1].held != vi) {     /* nobody holds them any more */
+		v->holder = -1;
+		v->tear = 0.0f;
+		v->tearBase = 1e9f;
+		v->stun = 1.2f;
 	}
-	for (int i = 0; i < NUM_BOTS; i++) g_bot[i].held = -1;
 }
 
-static void reset_player(void)       /* B button */
+static void rip_actor(int vi, int by, V3 away)
 {
-	if (g_caught) return;
-	place_player(g_spawnCell);
-}
-
-static void start_round(void)
-{
-	g_round++;
-	g_monster = rand() % (NUM_BOTS + 1);
-	memset(g_gib, 0, sizeof(g_gib));
-	g_caught = false; g_catcher = -1; g_caughtT = 0.0f; g_deadT = 0.0f;
-	g_hurt = 0.0f; g_playerAlive = true;
-
-	int centerCell = pos_cell(v3(0, 0, 0));
-	if (!cell_open(centerCell % MAP_W, centerCell / MAP_W)) centerCell = random_open_cell();
-	static int dm[NCELL];
-	bfs(centerCell, dm);
-
-	int cellOf[NUM_BOTS + 1];
-	for (int e = 0; e <= NUM_BOTS; e++) {
-		int c = centerCell;
-		if (e != g_monster) {
-			for (int t = 0; t < 200; t++) {
-				c = random_open_cell();
-				bool clash = false;
-				for (int k = 0; k < e; k++) if (cellOf[k] == c) clash = true;
-				if (dm[c] >= 6 && !clash) break;
-			}
+	Actor *v = &g_act[vi];
+	if (!v->alive) return;
+	rip_apart(v->pos, away, v->skin);
+	v->alive = false;
+	v->holder = -1;
+	for (int e = 0; e < NUM_ACTORS; e++)
+		for (int h = 0; h < 2; h++) {
+			if (g_act[e].hand[h].held == vi) g_act[e].hand[h].held = -1;
+			if (e == vi) g_act[e].hand[h].grabbed = false;
 		}
-		cellOf[e] = c;
+	g_shake = fmaxf(g_shake, 0.7f);
+	if (vi == 0) {
+		g_hurt = 1.0f;
+		g_shake = 0.9f;
+		g_deadT = 0.0f;
+		g_catcher = by;
 	}
-	for (int i = 0; i < NUM_BOTS; i++) {
-		Bot *b = &g_bot[i];
-		memset(b, 0, sizeof(*b));
-		b->p = cell_center(cellOf[i + 1]);
-		b->dir = v3(0, 0, -1);
-		b->alive = true;
-		b->monster = (g_monster == i + 1);
-		b->skin = (g_set.furSkin + 1 + i) % 6;
-		b->held = -1;
-		b->goal = cellOf[i + 1];
-	}
-	g_spawnCell = cellOf[0];
-	place_player(g_spawnCell);
-	g_phase = PH_INTERMISSION;
-	g_phaseT = INTERMISSION_T;
 }
 
-static void end_round(bool monsterWon)
+/* ---- arm helpers ---- */
+/* critically-damped smoothing (acceleration limited, no overshoot) */
+static V3 smooth_damp(V3 cur, V3 target, V3 *vel, float smoothTime, float maxSpeed, float dt)
 {
-	g_phase = PH_END;
-	g_phaseT = ROUND_END_T;
-	bool youWin = (g_monster == 0) ? monsterWon : (g_playerAlive && !monsterWon);
-	if (youWin) g_wins++; else g_losses++;
-	set_msg(youWin ? "YOU WIN THE ROUND!" : "YOU LOSE THE ROUND", 240);
+	float omega = 2.0f / smoothTime, x = omega * dt;
+	float ex = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
+	V3 orig = target;
+	V3 change = v3clamp(v3sub(cur, target), maxSpeed * smoothTime);
+	target = v3sub(cur, change);
+	V3 temp = v3mul(v3add(*vel, v3mul(change, omega)), dt);
+	*vel = v3mul(v3sub(*vel, v3mul(temp, omega)), ex);
+	V3 out = v3add(target, v3mul(v3add(change, temp), ex));
+	if (v3dot(v3sub(orig, cur), v3sub(out, orig)) > 0.0f) { out = orig; *vel = v3(0, 0, 0); }
+	return out;
 }
 
-static void round_update(void)
+/* Two-bone arm: where the elbow sits for a shoulder S and a hand H.  The bend
+ * direction is smoothed so the elbow never flicks. */
+static V3 arm_elbow(Actor *a, int h, V3 S, V3 H)
 {
-	if (g_phase == PH_INTERMISSION) {
-		g_phaseT -= DT;
-		if (g_phaseT <= 0.0f) {
-			g_phase = PH_RUNNING; g_phaseT = ROUND_T;
-			set_msg(g_monster == 0 ? "GO! CATCH THEM ALL" : "GO! RUN!", 120);
-		}
-	} else if (g_phase == PH_RUNNING) {
-		g_phaseT -= DT;
-		if (count_runners() == 0) end_round(true);
-		else if (g_phaseT <= 0.0f) end_round(false);
-		else if (!g_playerAlive) {                     /* spectating: skip ahead */
-			g_deadT += DT;
-			if (g_deadT > 3.0f) end_round(true);
-		}
+	float seg = a->reach * 0.5f;                      /* upper arm = forearm length */
+	V3 d = v3sub(H, S);
+	float dist = v3len(d);
+	if (dist >= 1.998f * seg) return v3mul(v3add(S, H), 0.5f);          /* fully straight */
+	V3 fwd = yaw_rot(v3(0, 0, -1), a->yaw);
+	V3 axis = (dist > 1e-4f) ? v3mul(d, 1.0f / dist) : fwd;
+	float side = (h == 0) ? -1.0f : 1.0f;
+	V3 out = yaw_rot(v3(side, 0, 0), a->yaw);
+	V3 pole = v3add(v3add(v3mul(out, 0.55f), v3(0, -1.0f, 0)), yaw_rot(v3(0, 0, -0.35f), a->yaw));
+	float k = clampf(dist / 0.12f, 0.0f, 1.0f);
+	V3 planeAxis = v3norm(v3add(v3mul(axis, k), v3mul(fwd, 1.0f - k)));
+	V3 perp = v3sub(pole, v3mul(planeAxis, v3dot(pole, planeAxis)));
+	perp = v3sub(perp, v3mul(axis, v3dot(perp, axis)));
+	if (v3len(perp) < 0.05f) perp = v3sub(out, v3mul(axis, v3dot(out, axis)));
+	perp = v3norm(perp);
+	Hand *hd = &a->hand[h];
+	if (v3dot(hd->perp, hd->perp) < 0.25f) {
+		hd->perp = perp;
 	} else {
-		g_phaseT -= DT;
-		if (g_phaseT <= 0.0f) start_round();
+		V3 pm = v3add(v3mul(hd->perp, 0.7f), v3mul(perp, 0.3f));
+		pm = v3sub(pm, v3mul(axis, v3dot(pm, axis)));
+		if (v3len(pm) > 0.05f) perp = v3norm(pm);
+		hd->perp = perp;
 	}
-}
-
-static void bot_pick_escape(Bot *b, int myCell)
-{
-	static int dm[NCELL], ds[NCELL];
-	bfs(pos_cell(ent_pos(g_monster)), dm);
-	bfs(myCell, ds);
-	int best = myCell;
-	float bs = -1e9f;
-	for (int c = 0; c < NCELL; c++) {
-		if (!cell_open(c % MAP_W, c / MAP_W) || dm[c] >= 9999 || ds[c] >= 9999) continue;
-		float score = (float)dm[c] - 1.2f * (float)ds[c];
-		if (dm[c] <= ds[c]) score -= 20.0f;
-		if (score > bs) { bs = score; best = c; }
-	}
-	b->goal = best;
-	bfs(best, b->dist);
-}
-
-static void bot_update(int bi)
-{
-	Bot *b = &g_bot[bi];
-	if (!b->alive || b->held >= 0) return;
-	const float dt = DT;
-	b->think -= dt;
-	if (b->stun > 0.0f) b->stun -= dt;
-	bool running = (g_phase == PH_RUNNING);
-	bool idle = (g_phase == PH_END) || (b->monster && !running) || b->stun > 0.0f;
-	if (idle) return;
-
-	int myCell = pos_cell(b->p);
-	float speed = BOT_WANDER_SPEED;
-	if (b->monster) {
-		speed = BOT_MONSTER_SPEED;
-		if (b->think <= 0.0f) {
-			int best = -1;
-			float bd = 1e9f;
-			for (int e = 0; e <= NUM_BOTS; e++) {
-				if (e == bi + 1 || !ent_alive(e) || ent_monster(e)) continue;
-				V3 d = v3sub(ent_pos(e), b->p); d.y = 0.0f;
-				float l = v3len(d);
-				if (l < bd) { bd = l; best = e; }
-			}
-			bfs(best >= 0 ? pos_cell(ent_pos(best)) : myCell, b->dist);
-			b->think = 0.30f;
-		}
-	} else {
-		V3 md = v3sub(ent_pos(g_monster), b->p); md.y = 0.0f;
-		bool threat = running && ent_alive(g_monster) && v3len(md) < FLEE_R;
-		if (threat) {
-			speed = BOT_FLEE_SPEED;
-			if (b->think <= 0.0f) { bot_pick_escape(b, myCell); b->think = 0.5f; }
-		} else if (b->think <= 0.0f || myCell == b->goal) {
-			b->goal = random_open_cell();
-			bfs(b->goal, b->dist);
-			b->think = 4.0f + frand01() * 4.0f;
-		}
-	}
-	int nx = step_down(myCell, b->dist);
-	V3 target = cell_center(nx);
-	V3 d = v3sub(target, b->p); d.y = 0.0f;
-	float len = v3len(d);
-	if (len > 0.02f) {
-		V3 dir = v3mul(d, 1.0f / len);
-		float step = fminf(speed * dt, len);
-		b->p = v3add(b->p, v3mul(dir, step));
-		V3 nd = v3add(v3mul(b->dir, 0.8f), v3mul(dir, 0.2f));
-		b->dir = v3norm(nd);
-		if (v3len(b->dir) < 0.5f) b->dir = dir;
-		b->walk += speed * dt * 2.2f;
-	}
-}
-
-static void bot_monster_catch(int bi)
-{
-	Bot *m = &g_bot[bi];
-	if (!m->alive || !m->monster || g_phase != PH_RUNNING || m->stun > 0.0f || g_caught) return;
-	V3 mc = v3add(m->p, v3(0, 0.62f, 0));
-	for (int e = 0; e <= NUM_BOTS; e++) {
-		if (e == bi + 1 || !ent_alive(e) || ent_monster(e)) continue;
-		if (v3len(v3sub(ent_center(e), mc)) >= MONSTER_GRAB_R || !los(m->p, ent_pos(e))) continue;
-		if (e == 0) { g_caught = true; g_catcher = bi; g_caughtT = 0.0f; m->stun = RIP_T + 0.6f; }
-		else        { rip_bot(e - 1, m->dir); m->stun = 0.8f; }
-		return;
-	}
-}
-
-static void release_bot_from_hand(int h, bool drop)
-{
-	Hand *hd = &g_hand[h];
-	if (hd->heldBot < 0) return;
-	Bot *b = &g_bot[hd->heldBot];
-	b->held = -1;
-	if (drop && b->alive) { b->p = cell_center(pos_cell(b->p)); b->stun = 1.5f; b->stage = 0.0f; }
-	hd->heldBot = -1;
+	float half = 0.5f * dist;
+	float hgt = sqrtf(fmaxf(seg * seg - half * half, 0.0f));
+	return v3add(v3add(S, v3mul(axis, half)), v3mul(perp, hgt));
 }
 
 /* Move a hand toward its target in small steps so it can never tunnel
@@ -1190,17 +1409,17 @@ static bool move_hand(V3 *H, V3 target, V3 *nOut)
 	return contact;
 }
 
-static void body_collide(void)
+static void body_collide(Actor *a)
 {
 	bool onSurface = false;
 	for (int it = 0; it < 4; it++) {
 		bool any = false;
 		for (int i = 0; i < g_nSolids; i++) {
 			V3 n; float pen;
-			if (sphere_vs_solid(&g_solids[i], g_pos, BODY_R, &n, &pen)) {
-				g_pos = v3add(g_pos, v3mul(n, pen));
-				float vn = v3dot(g_vel, n);
-				if (vn < 0.0f) g_vel = v3sub(g_vel, v3mul(n, vn));
+			if (sphere_vs_solid(&g_solids[i], a->pos, BODY_R, &n, &pen)) {
+				a->pos = v3add(a->pos, v3mul(n, pen));
+				float vn = v3dot(a->vel, n);
+				if (vn < 0.0f) a->vel = v3sub(a->vel, v3mul(n, vn));
 				if (n.y > 0.6f) onSurface = true;    /* standing / lying on something */
 				any = true;
 			}
@@ -1209,78 +1428,62 @@ static void body_collide(void)
 	}
 	if (onSurface) {                                 /* ground friction: once per frame */
 		float f = clampf(1.0f - BODY_FLOOR_FRICTION * DT, 0.0f, 1.0f);
-		g_vel.x *= f; g_vel.z *= f;
+		a->vel.x *= f; a->vel.z *= f;
 	}
 }
 
-/* One fixed 1/60 s simulation step. dyaw/dpitch = gyro/D-Pad look (radians). */
-/* critically-damped smoothing (acceleration limited, no overshoot) */
-static V3 smooth_damp(V3 cur, V3 target, V3 *vel, float smoothTime, float maxSpeed, float dt)
+static void place_actor(int e, int node)
 {
-	float omega = 2.0f / smoothTime, x = omega * dt;
-	float ex = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
-	V3 orig = target;
-	V3 change = v3clamp(v3sub(cur, target), maxSpeed * smoothTime);
-	target = v3sub(cur, change);
-	V3 temp = v3mul(v3add(*vel, v3mul(change, omega)), dt);
-	*vel = v3mul(v3sub(*vel, v3mul(temp, omega)), ex);
-	V3 out = v3add(target, v3mul(v3add(change, temp), ex));
-	if (v3dot(v3sub(orig, cur), v3sub(out, orig)) > 0.0f) { out = orig; *vel = v3(0, 0, 0); }
-	return out;
-}
-
-/* Two-bone arm: where the elbow sits for a shoulder S and a hand H.  The bend
- * direction is smoothed so the elbow never flicks. */
-static V3 arm_elbow(int h, V3 S, V3 H)
-{
-	float a = reach_now() * 0.5f;                     /* upper arm = forearm length */
-	V3 d = v3sub(H, S);
-	float dist = v3len(d);
-	if (dist >= 1.998f * a) return v3mul(v3add(S, H), 0.5f);          /* fully straight */
-	V3 fwd = yaw_rot(v3(0, 0, -1), g_yaw);
-	V3 axis = (dist > 1e-4f) ? v3mul(d, 1.0f / dist) : fwd;
-	float side = (h == 0) ? -1.0f : 1.0f;
-	V3 out = yaw_rot(v3(side, 0, 0), g_yaw);
-	V3 pole = v3add(v3add(v3mul(out, 0.55f), v3(0, -1.0f, 0)), yaw_rot(v3(0, 0, -0.35f), g_yaw));
-	float k = clampf(dist / 0.12f, 0.0f, 1.0f);
-	V3 planeAxis = v3norm(v3add(v3mul(axis, k), v3mul(fwd, 1.0f - k)));
-	V3 perp = v3sub(pole, v3mul(planeAxis, v3dot(pole, planeAxis)));
-	perp = v3sub(perp, v3mul(axis, v3dot(perp, axis)));
-	if (v3len(perp) < 0.05f) perp = v3sub(out, v3mul(axis, v3dot(out, axis)));
-	perp = v3norm(perp);
-	Hand *hd = &g_hand[h];
-	if (v3dot(hd->perp, hd->perp) < 0.25f) {
-		hd->perp = perp;
-	} else {
-		V3 pm = v3add(v3mul(hd->perp, 0.7f), v3mul(perp, 0.3f));
-		pm = v3sub(pm, v3mul(axis, v3dot(pm, axis)));
-		if (v3len(pm) > 0.05f) perp = v3norm(pm);
-		hd->perp = perp;
+	Actor *a = &g_act[e];
+	V3 p = node_pos(node);
+	a->pos = v3(p.x, p.y + 0.9f, p.z);
+	a->vel = v3(0, 0, 0);
+	a->holder = -1; a->tear = 0.0f; a->tearBase = 1e9f; a->injured = false; a->stun = 0.0f;
+	a->stuckT = 0.0f; a->stuckPos = a->pos;
+	float reach = (e == 0) ? ARM_REACH * st_reach() : ARM_REACH;
+	for (int h = 0; h < 2; h++) {
+		Hand *hd = &a->hand[h];
+		memset(hd, 0, sizeof(*hd));
+		hd->n = v3(0, 1, 0);
+		hd->held = -1;
+		if (e == 0) {
+			hd->y = g_set.autoReset ? READY_Y : 0.0f;
+		} else {
+			hd->y = -0.55f;
+			hd->L = v3((h == 0 ? -0.2f : 0.2f) * reach, -0.4f * reach, 0.1f * reach);
+			hd->cmdHeld = hd->L;
+		}
+		hd->H = shoulder_pos(a, h);
+		hd->anchor = hd->H;
 	}
-	float half = 0.5f * dist;
-	float hgt = sqrtf(fmaxf(a * a - half * half, 0.0f));
-	return v3add(v3add(S, v3mul(axis, half)), v3mul(perp, hgt));
+	for (int i = 0; i < NUM_ACTORS; i++)
+		for (int h = 0; h < 2; h++)
+			if (g_act[i].hand[h].held == e) g_act[i].hand[h].held = -1;
 }
 
-/* One fixed 1/60 s simulation step. dyaw/dpitch = gyro/D-Pad look (radians). */
-static void update_game(const GameInput *in, float dyaw, float dpitch)
+/* One fixed 1/60 s simulation step for one actor.  dyaw/dpitch = look change (radians). */
+static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 {
+	Actor *a = &g_act[e];
 	const float dt = DT;
-	const float reach = reach_now();
-	const float vmax = HAND_MAX_SPEED * st_armSpeed();
-	const float yrate = Y_RATE * st_armSpeed();
+	a->reach = (e == 0) ? ARM_REACH * st_reach() : ARM_REACH;
+	a->aspeed = (e == 0) ? st_armSpeed() : 1.0f;
+	const float reach = a->reach;
+	const float vmax = HAND_MAX_SPEED * a->aspeed;
+	const float yrate = Y_RATE * a->aspeed;
+	const bool autoReset = (e == 0) && g_set.autoReset;
 
-	g_time += dt;
-	g_yaw += dyaw;
-	if (g_yaw > PI_F) g_yaw -= 2.0f * PI_F; else if (g_yaw < -PI_F) g_yaw += 2.0f * PI_F;
-	g_pitch = clampf(g_pitch + dpitch, -1.50f, 1.50f);
+	a->yaw = wrap_pi(a->yaw + dyaw);
+	a->pitch = clampf(a->pitch + dpitch, -1.50f, 1.50f);
 
 	/* 1) Arms: the stick/touch position is a TARGET inside the reach sphere.  Tiny
 	 *    changes are ignored and the arm glides to the target (smoothed). */
 	for (int h = 0; h < 2; h++) {
-		Hand *hd = &g_hand[h];
+		Hand *hd = &a->hand[h];
 		if (!in->grabH[h]) {
-			if (g_set.autoReset) {
+			if (in->useY) {
+				hd->y += clampf(in->yset[h] - hd->y, -yrate * dt, yrate * dt);
+			} else if (autoReset) {
 				float yt = (in->ydir[h] != 0) ? (float)in->ydir[h] : READY_Y;
 				hd->y += clampf(yt - hd->y, -yrate * dt, yrate * dt);
 			} else {
@@ -1290,185 +1493,499 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		V3 cmd = v3clamp(v3(in->sx[h] * reach, hd->y * reach, in->sz[h] * reach), reach);
 		if (v3len(v3sub(cmd, hd->cmdHeld)) < ARM_GATE * reach) cmd = hd->cmdHeld; else hd->cmdHeld = cmd;
 		V3 newL = smooth_damp(hd->L, cmd, &hd->Lv, ARM_SMOOTH_T, vmax, dt);
-		hd->vrel = yaw_rot(v3mul(v3sub(newL, hd->L), 1.0f / dt), g_yaw);   /* velocity relative to the body */
+		hd->vrel = yaw_rot(v3mul(v3sub(newL, hd->L), 1.0f / dt), a->yaw);   /* velocity relative to the body */
 		hd->L = newL;
 	}
 
 	/* 2) Hands move to where the arms want them but cannot enter solid geometry.
 	 *    A hand that is gripping a surface stays locked on its anchor. */
 	for (int h = 0; h < 2; h++) {
-		Hand *hd = &g_hand[h];
+		Hand *hd = &a->hand[h];
 		hd->wasContact = hd->contact;
 		if (hd->grabbed) {
 			hd->H = hd->anchor;
 			hd->contact = true;
 		} else {
-			V3 target = v3add(shoulder_pos(h), yaw_rot(hd->L, g_yaw));
+			V3 target = v3add(shoulder_pos(a, h), yaw_rot(hd->L, a->yaw));
 			V3 n = hd->n;
 			hd->contact = move_hand(&hd->H, target, &n);
 			hd->n = n;
-			if (hd->contact && !hd->wasContact) {        /* hard-slap vignette */
+			if (e == 0 && hd->contact && !hd->wasContact) {        /* hard-slap vignette */
 				float vin = -v3dot(hd->vrel, n);
 				if (vin > 3.5f) g_slap = fmaxf(g_slap, clampf(0.25f + (vin - 3.5f) / 9.0f, 0.25f, 1.0f));
 			}
 		}
 	}
 
-	/* 3) Grabbing.  Monster: grab a runner that is within reach of the hand and keep
-	 *    holding to hurt, then rip them apart.  Everyone: hang on a touched surface. */
+	/* 3) Grabbing.  Monster: grab a runner within reach of the hand and keep holding
+	 *    (holding is harmless).  Everyone: hang on a touched surface. */
 	for (int h = 0; h < 2; h++) {
-		Hand *hd = &g_hand[h];
+		Hand *hd = &a->hand[h];
 		bool wants = in->grabA || in->grabH[h];
-		if (hd->heldBot >= 0) {
-			Bot *b = &g_bot[hd->heldBot];
-			if (!b->alive) { hd->heldBot = -1; }
-			else if (!wants) { release_bot_from_hand(h, true); }
-			else {
-				V3 target = v3sub(hd->H, v3(0, 0.62f, 0));
-				b->p = v3add(b->p, v3mul(v3sub(target, b->p), 0.5f));
-				b->stage += dt;
-				g_shake = fmaxf(g_shake, 0.12f);
-				if (!b->injured && b->stage >= INJURE_T) {
-					b->injured = true;
-					spawn_gib(v3add(b->p, v3(0, 0.7f, 0)), v3(frand01() * 3.0f - 1.5f, 3.0f, frand01() * 3.0f - 1.5f), 0.10f, b->skin, 1);
-					g_shake = fmaxf(g_shake, 0.4f);
-				}
-				if (b->stage >= RIP_T) {
-					V3 away = v3norm(v3sub(hd->H, shoulder_pos(h)));
-					rip_bot((int)(b - g_bot), away);
-					hd->heldBot = -1;
-				}
-			}
-		} else if (g_monster == 0 && g_playerAlive && g_phase == PH_RUNNING && wants) {
+		if (hd->held >= 0) {
+			if (!g_act[hd->held].alive || !wants || !a->monster) release_hand(a, h);
+		} else if (wants && a->monster && g_phase == PH_RUNNING && a->stun <= 0.0f) {
 			int best = -1;
 			float bd = MONSTER_GRAB_R;
-			for (int i = 0; i < NUM_BOTS; i++) {
-				Bot *b = &g_bot[i];
-				if (!b->alive || b->monster || b->held >= 0) continue;
-				V3 c = v3add(b->p, v3(0, 0.62f, 0));
-				float dd = v3len(v3sub(c, hd->H));
-				if (dd < bd && los(hd->H, b->p)) { bd = dd; best = i; }
+			for (int i = 0; i < NUM_ACTORS; i++) {
+				Actor *v = &g_act[i];
+				if (i == e || !v->alive || v->monster) continue;
+				if (v->holder >= 0 && v->holder != e) continue;
+				float dd = v3len(v3sub(v->pos, hd->H));
+				if (dd < bd && los(hd->H, v->pos)) { bd = dd; best = i; }
 			}
-			if (best >= 0) { g_bot[best].held = h; g_bot[best].stage = 0.0f; hd->heldBot = best; }
+			if (best >= 0) { hd->held = best; g_act[best].holder = e; }
 		}
-		if (!wants || hd->heldBot >= 0) hd->grabbed = false;
+		if (!wants || hd->held >= 0) hd->grabbed = false;
 		else if (!hd->grabbed && hd->contact) { hd->grabbed = true; hd->anchor = hd->H; }
+	}
+
+	/* 3b) Drag what we hold along with the hands.  Holding with BOTH hands and then
+	 *     pulling them apart tears the victim in two - that is the only way to rip. */
+	for (int h = 0; h < 2; h++) {
+		Hand *hd = &a->hand[h];
+		int vi = hd->held;
+		if (vi < 0) continue;
+		Actor *v = &g_act[vi];
+		bool both = (a->hand[1 - h].held == vi);
+		if (both && h == 1) continue;                       /* handled once, by hand 0 */
+		V3 target = both ? v3mul(v3add(a->hand[0].H, a->hand[1].H), 0.5f) : hd->H;
+		V3 toMe = v3sub(a->pos, target); toMe.y = 0.0f;
+		target = v3add(target, v3mul(v3norm(toMe), 0.30f));       /* hold them in front of the chest */
+		v->pos = v3add(v->pos, v3mul(v3sub(target, v->pos), 0.5f));
+		resolve_sphere(&v->pos, BODY_R, NULL);
+		v->vel = v3(0, 0, 0);
+		g_shake = fmaxf(g_shake, 0.08f);
+		if (both) {
+			float sep = v3len(v3sub(a->hand[0].H, a->hand[1].H));
+			if (v->tearBase > 1e8f) v->tearBase = sep; else v->tearBase = fminf(v->tearBase, sep);
+			float need = fminf(v->tearBase + RIP_PULL, RIP_MAX_SEP) - v->tearBase;   /* spread needed from the closest spacing */
+			float prog = clampf((sep - v->tearBase - 0.2f) / fmaxf(need - 0.2f, 0.3f), 0.0f, 1.0f);
+			v->tear += (prog - v->tear) * 0.35f;
+			if (prog > 0.0f) g_shake = fmaxf(g_shake, 0.12f + 0.4f * prog);
+			if (!v->injured && prog >= 0.5f) {
+				v->injured = true;
+				spawn_gib(v3add(v->pos, v3(0, 0.3f, 0)), v3(frand01() * 3.0f - 1.5f, 3.0f, frand01() * 3.0f - 1.5f), 0.10f, v->skin, 1);
+			}
+			if (prog >= 1.0f) {
+				V3 away = v3norm(v3sub(v->pos, a->pos));
+				rip_actor(vi, e, away);
+				a->stun = 0.8f;
+			}
+		} else {
+			v->tearBase = 1e9f;
+			v->tear *= 0.9f;
+		}
 	}
 
 	/* 4) Which hands are acting on the body */
 	for (int h = 0; h < 2; h++) {
-		Hand *hd = &g_hand[h];
+		Hand *hd = &a->hand[h];
 		hd->pushing = hd->contact && !hd->grabbed && (v3dot(hd->vrel, hd->n) <= PUSH_TOLERANCE);
 		hd->wasEngaged = hd->engaged;
 		hd->engaged = hd->pushing || hd->grabbed;
 	}
 
-	/* 5) Body velocity.  Gravity always acts.  A hand hanging from a surface, pushing
-	 *    on a floor-like surface, or pinched between two walls replaces the velocity with
-	 *    the exact inverse of its own velocity.  One wall contact is a little sticky: it
-	 *    drags you, barely pushes you away, and you slide down it slowly. */
-	V3 v = g_vel;
-	v.y -= GRAVITY * dt;
-	int nEng = 0, nPush = 0;
-	bool support = false;
-	V3 acc = v3(0, 0, 0), nrm[2];
-	for (int h = 0; h < 2; h++) {
-		Hand *hd = &g_hand[h];
-		if (!hd->engaged) continue;
-		V3 inv = v3mul(hd->vrel, -1.0f);
-		acc = v3add(acc, inv);
-		nEng++;
-		V3 linv = inv;                                   /* take-off speed: walls give little push-off */
-		if (!hd->grabbed && hd->n.y < SUPPORT_NY)
-			linv = v3sub(inv, v3mul(hd->n, v3dot(inv, hd->n) * (1.0f - WALL_BOUNCE)));
-		hd->launch = v3add(v3mul(hd->launch, LAUNCH_SMOOTH), v3mul(linv, 1.0f - LAUNCH_SMOOTH));
-		if (hd->grabbed) {
-			support = true;
-		} else {
-			if (hd->n.y >= SUPPORT_NY) support = true;
-			nrm[nPush++] = hd->n;
+	if (a->holder >= 0) {                                   /* being held: the holder moves us */
+		a->vel = v3(0, 0, 0);
+		for (int h = 0; h < 2; h++) a->hand[h].launch = v3(0, 0, 0);
+	} else {
+		/* 5) Body velocity.  Gravity always acts.  A hand hanging from a surface, pushing
+		 *    on a floor-like surface, or pinched between two walls replaces the velocity with
+		 *    the exact inverse of its own velocity.  One wall contact is a little sticky. */
+		V3 v = a->vel;
+		v.y -= GRAVITY * dt;
+		int nEng = 0, nPush = 0;
+		bool support = false;
+		V3 acc = v3(0, 0, 0), nrm[2];
+		for (int h = 0; h < 2; h++) {
+			Hand *hd = &a->hand[h];
+			if (!hd->engaged) continue;
+			V3 inv = v3mul(hd->vrel, -1.0f);
+			acc = v3add(acc, inv);
+			nEng++;
+			V3 linv = inv;                                   /* take-off speed: walls give little push-off */
+			if (!hd->grabbed && hd->n.y < SUPPORT_NY)
+				linv = v3sub(inv, v3mul(hd->n, v3dot(inv, hd->n) * (1.0f - WALL_BOUNCE)));
+			hd->launch = v3add(v3mul(hd->launch, LAUNCH_SMOOTH), v3mul(linv, 1.0f - LAUNCH_SMOOTH));
+			if (hd->grabbed) {
+				support = true;
+			} else {
+				if (hd->n.y >= SUPPORT_NY) support = true;
+				nrm[nPush++] = hd->n;
+			}
 		}
-	}
-	if (!support && nPush == 2 && v3dot(nrm[0], nrm[1]) < -0.5f) support = true;   /* pinch */
-	if (nEng > 0) {
-		if (support) {
-			v = v3mul(acc, 1.0f / (float)nEng);
+		if (!support && nPush == 2 && v3dot(nrm[0], nrm[1]) < -0.5f) support = true;   /* pinch */
+		if (nEng > 0) {
+			if (support) {
+				v = v3mul(acc, 1.0f / (float)nEng);
+			} else {
+				for (int h = 0; h < 2; h++) {
+					Hand *hd = &a->hand[h];
+					if (!hd->engaged) continue;
+					V3 inv = v3mul(hd->vrel, -1.0f), n = hd->n;
+					float vnI = v3dot(inv, n), vnF = v3dot(v, n);
+					v = v3add(v, v3mul(n, (vnI * WALL_BOUNCE - vnF) * WALL_DRAG));      /* soft push-off */
+					V3 vt = v3sub(v, v3mul(n, v3dot(v, n)));
+					V3 it = v3sub(inv, v3mul(n, v3dot(inv, n)));
+					v = v3add(v, v3mul(v3sub(it, vt), WALL_DRAG));                      /* drag along it */
+				}
+			}
 		} else {
+			V3 best = v3(0, 0, 0);
+			bool released = false;
 			for (int h = 0; h < 2; h++) {
-				Hand *hd = &g_hand[h];
-				if (!hd->engaged) continue;
-				V3 inv = v3mul(hd->vrel, -1.0f), n = hd->n;
-				float vnI = v3dot(inv, n), vnF = v3dot(v, n);
-				v = v3add(v, v3mul(n, (vnI * WALL_BOUNCE - vnF) * WALL_DRAG));      /* soft push-off, no drifting away */
-				V3 vt = v3sub(v, v3mul(n, v3dot(v, n)));
-				V3 it = v3sub(inv, v3mul(n, v3dot(inv, n)));
-				v = v3add(v, v3mul(v3sub(it, vt), WALL_DRAG));                      /* drag along it */
+				Hand *hd = &a->hand[h];
+				if (hd->wasEngaged && !hd->engaged) {        /* let go: keep the speed it gave us */
+					if (!released || v3len(hd->launch) > v3len(best)) best = hd->launch;
+					released = true;
+				}
+			}
+			if (released) {
+				if (v3len(best) > v3len(v)) v = best;
+			} else if (a->hand[0].contact || a->hand[1].contact) {   /* planted hand dragging: friction */
+				float f = clampf(1.0f - PLANTED_FRICTION * dt, 0.0f, 1.0f);
+				v.x *= f; v.z *= f;
+			}
+		}
+		for (int h = 0; h < 2; h++)
+			if (!a->hand[h].engaged) a->hand[h].launch = v3(0, 0, 0);
+		a->vel = v3clamp(v, MAX_BODY_SPEED);
+
+		/* 6) Integrate the body, keep it within arm's length of anchored hands,
+		 *    then keep it out of solid objects */
+		a->pos = v3add(a->pos, v3mul(a->vel, dt));
+		for (int h = 0; h < 2; h++) {
+			Hand *hd = &a->hand[h];
+			if (!hd->grabbed) continue;
+			V3 d = v3sub(hd->anchor, shoulder_pos(a, h));
+			float dist = v3len(d), maxD = reach * 1.03f;
+			if (dist > maxD) a->pos = v3add(a->pos, v3mul(d, 1.0f - maxD / dist));
+		}
+		body_collide(a);
+	}
+
+	/* 7) elbows + out-of-bounds safety */
+	for (int h = 0; h < 2; h++) a->hand[h].elbow = arm_elbow(a, h, shoulder_pos(a, h), a->hand[h].H);
+	if (a->pos.y < -12.0f || fabsf(a->pos.x) > 60.0f || fabsf(a->pos.z) > 60.0f)
+		place_actor(e, e == 0 ? g_spawnNode : random_node());
+}
+
+/* ---------------------------------------------------------------------------
+ *  Bots.  A bot is driven by a virtual controller: it fills in the same
+ *  GameInput a player would (hand X/Z, hand height, grab) and then runs through
+ *  the exact same actor_step() physics.  Walking is a gorilla gait: plant a hand,
+ *  sweep it backward, lift it, swing it forward, plant the other hand.
+ * ------------------------------------------------------------------------- */
+#define BOT_WANDER_SPEED  2.2f
+#define BOT_FLEE_SPEED    3.5f
+#define BOT_MONSTER_SPEED 3.9f
+#define FLEE_R            14.0f
+#define BOT_STANCE_Y      (-0.55f)  /* hand height while planted on the floor   */
+#define BOT_LIFT_Y        (-0.36f)  /* hand height while swinging forward       */
+#define BOT_SPREAD        0.22f     /* hands this far out from the shoulders    */
+#define BOT_STROKE        0.42f     /* half length of one stroke (metres)       */
+#define BOT_STROKE_FRAC   0.56f     /* share of the cycle a hand is planted     */
+#define BOT_TURN_RATE     7.0f      /* rad/s                                    */
+#define BOT_LUNGE_R       1.8f
+#define BOT_HOLD_T        0.7f      /* hold a catch this long, then pull apart  */
+
+static void bot_stance(GameInput *in, float z)
+{
+	for (int h = 0; h < 2; h++) {
+		in->sx[h] = (h == 0 ? -BOT_SPREAD : BOT_SPREAD);
+		in->sz[h] = z;
+		in->yset[h] = BOT_STANCE_Y;
+	}
+}
+
+static void bot_gait(Actor *b, V3 wish, float speed, GameInput *in, float *dyaw)
+{
+	if (v3len(wish) < 0.01f || speed < 0.01f) { bot_stance(in, 0.1f); b->climb *= 0.9f; return; }
+	float want = atan2f(-wish.x, -wish.z);
+	float diff = wrap_pi(want - b->yaw);
+	float mt = BOT_TURN_RATE * DT;
+	*dyaw = clampf(diff, -mt, mt);
+	V3 dl = yaw_unrot(wish, b->yaw + *dyaw);                 /* wish in the body frame */
+	float amp = BOT_STROKE / ARM_REACH;
+
+	/* slope ahead (rise per metre along the wish direction): sweep the hands along it */
+	float gy; V3 gn;
+	float climbT = 0.0f;
+	if (ground_below(v3add(b->pos, v3mul(wish, 0.5f)), &gy, &gn) && gn.y > 0.3f)
+		climbT = clampf(-(gn.x * wish.x + gn.z * wish.z) / gn.y, -0.6f, 0.6f);
+	b->climb += (climbT - b->climb) * 0.08f;
+	float climb = b->climb;
+	float liftD = (BOT_LIFT_Y - BOT_STANCE_Y) + 0.25f * fabsf(climb);
+
+	float freq = speed * BOT_STROKE_FRAC / (2.0f * BOT_STROKE);
+	b->phase += freq * DT;
+	b->phase -= floorf(b->phase);
+	for (int h = 0; h < 2; h++) {
+		float ph = b->phase + 0.5f * (float)h;
+		ph -= floorf(ph);
+		float u, lift = 0.0f;
+		if (ph < BOT_STROKE_FRAC) {                          /* planted: sweep back */
+			u = 1.0f - 2.0f * ph / BOT_STROKE_FRAC;
+		} else {                                             /* in the air: swing forward */
+			float al = (ph - BOT_STROKE_FRAC) / (1.0f - BOT_STROKE_FRAC);
+			u = -1.0f + 2.0f * al;
+			if (al > 0.08f && al < 0.80f) lift = liftD;
+		}
+		in->sx[h] = (h == 0 ? -BOT_SPREAD : BOT_SPREAD) + dl.x * u * amp;
+		in->sz[h] = dl.z * u * amp;
+		in->yset[h] = BOT_STANCE_Y + climb * u * amp + lift;
+	}
+}
+
+/* where to walk next along the BFS field b->dist: aim down the corridor, not at corners */
+static bool bot_path_wish(Actor *b, V3 *wish)
+{
+	int me = node_of(b->pos);
+	if (b->dist[me] <= 0 || b->dist[me] >= 9999) return false;
+	int nx = step_down(me, b->dist);
+	if (nx == me) return false;
+	V3 c = node_pos(me), n = node_pos(nx);
+	V3 seg = v3sub(n, c); seg.y = 0.0f;
+	float len = v3len(seg);
+	V3 dir = (len > 1e-4f) ? v3mul(seg, 1.0f / len) : v3(0, 0, -1);
+	V3 rel = v3sub(b->pos, c); rel.y = 0.0f;
+	float t = clampf(v3dot(rel, dir) + 1.2f, 0.0f, len);
+	V3 target = v3add(c, v3mul(dir, t));
+	V3 w = v3sub(target, b->pos); w.y = 0.0f;
+	if (v3len(w) < 0.05f) w = dir;
+	*wish = v3norm(w);
+	return true;
+}
+
+static void bot_pick_escape(Actor *b)
+{
+	static int dm[NNODE], ds[NNODE];
+	int myNode = node_of(b->pos);
+	bfs(node_of(g_act[g_monster].pos), dm);
+	bfs(myNode, ds);
+	int best = myNode;
+	float bs = -1e9f;
+	for (int c = 0; c < NNODE; c++) {
+		if (!g_nodeReach[c] || g_nodeRamp[c] || dm[c] >= 9999 || ds[c] >= 9999) continue;
+		float score = (float)dm[c] - 1.2f * (float)ds[c];
+		if (dm[c] <= ds[c]) score -= 20.0f;
+		if (score > bs) { bs = score; best = c; }
+	}
+	b->goal = best;
+	bfs(best, b->dist);
+}
+
+static void bot_think(int e, GameInput *in, float *dyaw)
+{
+	Actor *b = &g_act[e];
+	memset(in, 0, sizeof(*in));
+	*dyaw = 0.0f;
+	in->useY = true;
+	bot_stance(in, 0.1f);
+	if (!b->alive) return;
+
+	if (b->holder >= 0) {                                     /* caught: flail */
+		for (int h = 0; h < 2; h++) {
+			in->sx[h] = sinf(g_time * 9.0f + (float)h * 2.4f) * 0.9f;
+			in->sz[h] = cosf(g_time * 7.0f + (float)h) * 0.8f;
+			in->yset[h] = 0.3f * sinf(g_time * 8.0f + (float)h);
+		}
+		return;
+	}
+
+	b->think -= DT;
+	if (b->stun > 0.0f) b->stun -= DT;
+	bool running = (g_phase == PH_RUNNING);
+	if (g_phase == PH_END || (b->monster && !running) || b->stun > 0.0f) return;
+
+	int myNode = node_of(b->pos);
+	V3 wish = v3(0, 0, 0);
+	float speed = BOT_WANDER_SPEED;
+
+	if (b->monster) {
+		speed = BOT_MONSTER_SPEED;
+		Actor *me = b;
+		bool h0 = me->hand[0].held >= 0, h1 = me->hand[1].held >= 0;
+		if (h0 || h1) {                                       /* hold, then pull the arms apart */
+			int vi = h0 ? me->hand[0].held : me->hand[1].held;
+			bool both = (me->hand[0].held == vi && me->hand[1].held == vi);
+			b->holdT += DT;
+			in->grabA = true;
+			V3 d = v3sub(g_act[vi].pos, b->pos);
+			*dyaw = clampf(wrap_pi(atan2f(-d.x, -d.z) - b->yaw), -BOT_TURN_RATE * DT, BOT_TURN_RATE * DT);
+			for (int h = 0; h < 2; h++) {
+				in->sx[h] = (h == 0 ? -0.22f : 0.22f);
+				in->sz[h] = 0.8f;
+				in->yset[h] = 0.4f;
+			}
+			if (both && b->holdT > BOT_HOLD_T) {
+				in->sx[0] = -1.0f; in->sx[1] = 1.0f;
+				in->sz[0] = in->sz[1] = 0.3f;
+			}
+			return;
+		}
+		b->holdT = 0.0f;
+		if (b->think <= 0.0f) {                               /* pick the nearest runner */
+			int best = -1;
+			float bd = 1e9f;
+			for (int i = 0; i < NUM_ACTORS; i++) {
+				if (i == e || !g_act[i].alive || g_act[i].monster) continue;
+				float l = v3len(v3sub(g_act[i].pos, b->pos));
+				if (l < bd) { bd = l; best = i; }
+			}
+			b->target = best;
+			bfs(best >= 0 ? node_of(g_act[best].pos) : myNode, b->dist);
+			b->think = 0.30f;
+		}
+		if (b->target >= 0 && g_act[b->target].alive && !g_act[b->target].monster) {
+			Actor *t = &g_act[b->target];
+			V3 d = v3sub(t->pos, b->pos);
+			if (v3len(d) < BOT_LUNGE_R && los(v3add(b->pos, v3(0, 0.1f, 0)), t->pos)) {   /* lunge and grab */
+				in->grabA = true;
+				*dyaw = clampf(wrap_pi(atan2f(-d.x, -d.z) - b->yaw), -BOT_TURN_RATE * DT, BOT_TURN_RATE * DT);
+				float ry = clampf(d.y / ARM_REACH, -0.8f, 0.9f);
+				for (int h = 0; h < 2; h++) {
+					in->sx[h] = (h == 0 ? -0.2f : 0.2f);
+					in->sz[h] = 1.0f;
+					in->yset[h] = ry;
+				}
+				return;
 			}
 		}
 	} else {
-		V3 best = v3(0, 0, 0);
-		bool released = false;
-		for (int h = 0; h < 2; h++) {
-			Hand *hd = &g_hand[h];
-			if (hd->wasEngaged && !hd->engaged) {        /* let go: keep the speed it gave us */
-				if (!released || v3len(hd->launch) > v3len(best)) best = hd->launch;
-				released = true;
+		bool threat = running && g_act[g_monster].alive && v3len(v3sub(g_act[g_monster].pos, b->pos)) < FLEE_R;
+		if (threat) {
+			speed = BOT_FLEE_SPEED;
+			if (b->think <= 0.0f) { bot_pick_escape(b); b->think = 0.5f; }
+		} else if (b->think <= 0.0f || myNode == b->goal || b->dist[myNode] >= 9999) {
+			b->goal = random_node();
+			bfs(b->goal, b->dist);
+			b->think = 4.0f + frand01() * 4.0f;
+		}
+	}
+
+	if (bot_path_wish(b, &wish)) {
+		bot_gait(b, wish, speed, in, dyaw);
+		if (v3len(v3sub(b->pos, b->stuckPos)) > 0.8f) { b->stuckPos = b->pos; b->stuckT = 0.0f; }
+		else if ((b->stuckT += DT) > 3.0f) {                  /* wedged somewhere: hop to the next cell */
+			int nx = step_down(myNode, b->dist);
+			place_actor(e, nx != myNode ? nx : myNode);
+			g_dbgUnstick++;
+		}
+	} else {
+		bot_stance(in, 0.1f);
+		b->stuckT = 0.0f;
+		b->stuckPos = b->pos;
+	}
+}
+
+/* ---------------------------------------------------------------------------
+ *  Round flow
+ * ------------------------------------------------------------------------- */
+static void start_round(void)
+{
+	g_round++;
+	g_monster = rand() % NUM_ACTORS;
+	memset(g_gib, 0, sizeof(g_gib));
+	g_deadT = 0.0f; g_hurt = 0.0f; g_catcher = -1;
+
+	int centerNode = node_id(0, 5, 5);
+	static int dm[NNODE];
+	bfs(centerNode, dm);
+	int nodeOf[NUM_ACTORS];
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		int n = centerNode;
+		if (e != g_monster) {
+			for (int t = 0; t < 300; t++) {
+				n = random_node();
+				bool clash = false;
+				for (int k = 0; k < e; k++) if (nodeOf[k] == n) clash = true;
+				if (dm[n] >= 6 && !clash) break;
 			}
 		}
-		if (released) {
-			if (v3len(best) > v3len(v)) v = best;
-		} else if (g_hand[0].contact || g_hand[1].contact) {   /* planted hand dragging: friction */
-			float f = clampf(1.0f - PLANTED_FRICTION * dt, 0.0f, 1.0f);
-			v.x *= f; v.z *= f;
+		nodeOf[e] = n;
+	}
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		Actor *a = &g_act[e];
+		float keepYaw = a->yaw, keepPitch = a->pitch;
+		memset(a, 0, sizeof(*a));
+		a->alive = true;
+		a->monster = (e == g_monster);
+		a->skin = (e == 0) ? g_set.furSkin : (g_set.furSkin + e) % 6;
+		a->yaw = (e == 0) ? keepYaw : frand01() * 6.28f;
+		a->pitch = (e == 0) ? keepPitch : 0.0f;
+		a->goal = nodeOf[e];
+		a->target = -1;
+		place_actor(e, nodeOf[e]);
+	}
+	g_spawnNode = nodeOf[0];
+	g_phase = PH_INTERMISSION;
+	g_phaseT = INTERMISSION_T;
+	g_msgTimer = 0;
+}
+
+static void end_round(bool monsterWon)
+{
+	g_phase = PH_END;
+	g_phaseT = ROUND_END_T;
+	bool youWin = (g_monster == 0) ? monsterWon : (g_act[0].alive && !monsterWon);
+	if (youWin) g_wins++; else g_losses++;
+	set_msg(youWin ? "YOU WIN THE ROUND!" : "YOU LOSE THE ROUND", 300);
+}
+
+static void round_update(void)
+{
+	if (g_phase == PH_INTERMISSION) {
+		g_phaseT -= DT;
+		if (g_phaseT <= 0.0f) {
+			g_phase = PH_RUNNING; g_phaseT = ROUND_T;
+			set_msg(g_monster == 0 ? "GO! CATCH THEM ALL" : "GO! RUN!", 120);
 		}
-	}
-	for (int h = 0; h < 2; h++)
-		if (!g_hand[h].engaged) g_hand[h].launch = v3(0, 0, 0);
-	g_vel = v3clamp(v, MAX_BODY_SPEED);
-
-	/* 6) Integrate the body, keep it within arm's length of anchored hands,
-	 *    then keep it out of solid objects */
-	g_pos = v3add(g_pos, v3mul(g_vel, dt));
-	for (int h = 0; h < 2; h++) {
-		Hand *hd = &g_hand[h];
-		if (!hd->grabbed) continue;
-		V3 d = v3sub(hd->anchor, shoulder_pos(h));
-		float dist = v3len(d), maxD = reach * 1.03f;
-		if (dist > maxD) g_pos = v3add(g_pos, v3mul(d, 1.0f - maxD / dist));
-	}
-	body_collide();
-
-	/* 7) Caught by the monster: held in its grip, then torn apart */
-	if (g_caught) {
-		Bot *m = &g_bot[g_catcher];
-		V3 hold = v3add(m->p, v3add(v3mul(m->dir, 0.9f), v3(0, 1.0f, 0)));
-		g_pos = v3add(g_pos, v3mul(v3sub(hold, g_pos), 0.25f));
-		g_vel = v3(0, 0, 0);
-		g_caughtT += dt;
-		g_hurt = clampf(g_caughtT / RIP_T, 0.0f, 1.0f);
-		g_shake = fmaxf(g_shake, 0.5f * g_hurt);
-		if (g_caughtT >= RIP_T) {
-			rip_apart(g_pos, m->dir, g_set.furSkin);
-			g_playerAlive = false;
-			g_caught = false;
-			g_hurt = 1.0f;
-			g_shake = 0.8f;
-			m->stun = 1.0f;
-			for (int h = 0; h < 2; h++) { g_hand[h].grabbed = false; release_bot_from_hand(h, true); }
-			set_msg("YOU WERE TORN APART!", 240);
+	} else if (g_phase == PH_RUNNING) {
+		g_phaseT -= DT;
+		if (count_runners() == 0) end_round(true);
+		else if (g_phaseT <= 0.0f) end_round(false);
+		else if (!g_act[0].alive) {                    /* spectating: skip ahead a little later */
+			g_deadT += DT;
+			if (g_deadT > 4.0f) end_round(true);
 		}
+	} else {
+		g_phaseT -= DT;
+		if (g_phaseT <= 0.0f) start_round();
 	}
+}
 
-	/* 8) World: elbows, bots, gibs, round flow, effects */
-	for (int h = 0; h < 2; h++) g_hand[h].elbow = arm_elbow(h, shoulder_pos(h), g_hand[h].H);
-	for (int i = 0; i < NUM_BOTS; i++) { bot_update(i); bot_monster_catch(i); }
+/* One fixed 1/60 s world step: player input in, everything else follows. */
+static void update_game(const GameInput *in, float dyaw, float dpitch)
+{
+	g_time += DT;
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		Actor *a = &g_act[e];
+		if (!a->alive) continue;
+		GameInput gi;
+		float dy = 0.0f, dp = 0.0f;
+		if (e == 0) { gi = *in; dy = dyaw; dp = dpitch; }
+		else        { bot_think(e, &gi, &dy); }
+		actor_step(e, &gi, dy, dp);
+	}
 	gibs_update();
 	round_update();
-	g_slap = fmaxf(0.0f, g_slap - 3.0f * dt);
-	if (!g_caught) g_hurt = fmaxf(0.0f, g_hurt - 0.45f * dt);
-	g_shake = fmaxf(0.0f, g_shake - 2.5f * dt);
+	if (g_act[0].alive && g_act[0].holder >= 0) {        /* you are being held */
+		g_hurt = fmaxf(g_hurt, g_act[0].tear);
+		g_shake = fmaxf(g_shake, 0.1f + 0.4f * g_act[0].tear);
+	}
+	g_slap = fmaxf(0.0f, g_slap - 3.0f * DT);
+	if (!(g_act[0].alive && g_act[0].holder >= 0) && g_act[0].alive) g_hurt = fmaxf(0.0f, g_hurt - 0.9f * DT);
+	g_shake = fmaxf(0.0f, g_shake - 2.5f * DT);
 	if (g_msgTimer > 0) g_msgTimer--;
-	if (g_pos.y < -12.0f || fabsf(g_pos.x) > 60.0f || fabsf(g_pos.z) > 60.0f) place_player(g_spawnCell);
+}
+
+static void reset_player(void)       /* B button */
+{
+	Actor *a = &g_act[0];
+	if (!a->alive || a->holder >= 0) return;
+	place_actor(0, g_spawnNode);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1633,48 +2150,204 @@ static void process_gyro(const float raw[3], float *dyaw, float *dpitch)
 	*dpitch = g_pitchSign * dps[g_pitchAxis] * sens * DT * DEG2RAD;
 }
 
-/* ---------------------------------------------------------------------------
- *  Bottom-screen GUI: a 39 x 30 text grid drawn with the console.
- *  Top part = telemetry, bottom part = settings (3-row tall buttons / boxes).
- * ------------------------------------------------------------------------- */
-#define GRID_W 39
-#define GRID_H 30
-static char g_grid[GRID_H][GRID_W + 1];
-static char g_rowSgr[GRID_H];
 
+/* ---------------------------------------------------------------------------
+ *  2D drawing: pixel-font text and rectangles, batched into dynamic vertex
+ *  buffers.  The top screen HUD sits on the zero-parallax plane (so it is flat
+ *  in 3D); the bottom screen UI is drawn the same way with a mono camera.
+ * ------------------------------------------------------------------------- */
+typedef struct { float r, g, b, a; } Col;
+typedef struct { Vertex *v; int n, cap; } VBuf;
+static VBuf g_hudB, g_uiB;
+
+static const Col C_WHITE  = { 1.00f, 1.00f, 1.00f, 1.0f };
+static const Col C_CREAM  = { 0.96f, 0.91f, 0.72f, 1.0f };
+static const Col C_YELLOW = { 1.00f, 0.86f, 0.25f, 1.0f };
+static const Col C_RED    = { 0.95f, 0.14f, 0.10f, 1.0f };
+static const Col C_GREEN  = { 0.35f, 0.90f, 0.40f, 1.0f };
+static const Col C_GREY   = { 0.62f, 0.60f, 0.54f, 1.0f };
+static const Col C_BLACK  = { 0.00f, 0.00f, 0.00f, 0.85f };
+static const Col C_PANEL  = { 0.17f, 0.15f, 0.09f, 1.0f };
+static const Col C_PANEL2 = { 0.26f, 0.22f, 0.10f, 1.0f };
+static const Col C_HDR    = { 0.12f, 0.10f, 0.05f, 1.0f };
+
+static void vb_init(VBuf *b, int start, int cap) { b->v = g_vbo + start; b->n = 0; b->cap = cap; }
+
+static void vb_quad(VBuf *b, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, Col c)
+{
+	if (b->n + 6 > b->cap) return;
+	Vertex q[4] = {
+		{ x0, y0, 0, u0, v0, c.r, c.g, c.b, c.a }, { x1, y0, 0, u1, v0, c.r, c.g, c.b, c.a },
+		{ x1, y1, 0, u1, v1, c.r, c.g, c.b, c.a }, { x0, y1, 0, u0, v1, c.r, c.g, c.b, c.a }
+	};
+	static const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+	for (int i = 0; i < 6; i++) b->v[b->n++] = q[idx[i]];
+}
+
+static void vb_rect(VBuf *b, float x, float y, float w, float h, Col c)
+{
+	const float t = 4.0f / 64.0f;                       /* middle of the solid font cell */
+	vb_quad(b, floorf(x), floorf(y), floorf(x) + w, floorf(y) + h, t, t, t, t, c);
+}
+
+static int text_w(const char *s, int scale) { return (int)strlen(s) * 6 * scale; }
+
+static void vb_text(VBuf *b, float x, float y, int scale, const char *s, Col c)
+{
+	float px = floorf(x), py = floorf(y);
+	for (; *s; s++, px += 6.0f * (float)scale) {
+		int cell = font_cell(*s);
+		if (cell == 1) continue;
+		float u0 = (float)((cell % 8) * 8) / 64.0f, u1 = (float)((cell % 8) * 8 + 6) / 64.0f;
+		float v0 = (float)((cell / 8) * 8) / 64.0f,  v1 = (float)((cell / 8) * 8 + 8) / 64.0f;
+#if TEXT_FLIP_V
+		float t = v0; v0 = v1; v1 = t;
+#endif
+		vb_quad(b, px, py, px + 6.0f * (float)scale, py + 8.0f * (float)scale, u0, v0, u1, v1, c);
+	}
+}
+
+static void vb_text_sh(VBuf *b, float x, float y, int scale, const char *s, Col c)
+{
+	float o = (scale >= 3) ? 2.0f : 1.0f;
+	vb_text(b, x + o, y + o, scale, s, C_BLACK);
+	vb_text(b, x, y, scale, s, c);
+}
+
+static void vb_text_c(VBuf *b, float cx, float y, int scale, const char *s, Col c, bool shadow)
+{
+	float x = cx - (float)text_w(s, scale) * 0.5f;
+	if (shadow) vb_text_sh(b, x, y, scale, s, c); else vb_text(b, x, y, scale, s, c);
+}
+
+static void vb_bar(VBuf *b, float x, float y, float w, float h, float frac, Col fill)
+{
+	vb_rect(b, x - 1, y - 1, w + 2, h + 2, C_BLACK);
+	vb_rect(b, x, y, w, h, C_PANEL);
+	if (frac > 0.0f) vb_rect(b, x, y, w * clampf(frac, 0.0f, 1.0f), h, fill);
+}
+
+static void vb_flush(const VBuf *b, int start)
+{
+	if (b->n > 0) GSPGPU_FlushDataCache(g_vbo + start, (u32)(sizeof(Vertex) * (size_t)b->n));
+}
+
+/* ---------------------------------------------------------------------------
+ *  Top-screen HUD
+ * ------------------------------------------------------------------------- */
+static void hud_build(void)
+{
+	VBuf *b = &g_hudB;
+	vb_init(b, g_hudStart, HUD_VERTS);
+	const Actor *me = &g_act[0];
+	bool dead = !me->alive;
+	int secs = (int)ceilf(g_phaseT);
+	if (secs < 0) secs = 0;
+	char buf[64];
+
+	if (dead) vb_rect(b, 0, 0, 400, 240, (Col){ 0.30f, 0.0f, 0.0f, 0.38f });
+
+	/* top bar: role, timer, runners */
+	const char *role = dead ? "SPECTATING" : (g_monster == 0 ? "YOU: MONSTER" : "YOU: RUNNER");
+	vb_text_sh(b, 8, 8, 2, role, dead ? C_GREY : (g_monster == 0 ? C_RED : C_GREEN));
+	if (g_phase == PH_RUNNING) {
+		snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
+		vb_text_c(b, 200, 6, 3, buf, secs <= 10 ? C_RED : C_WHITE, true);
+	}
+	snprintf(buf, sizeof(buf), "RUNNERS %d", count_runners());
+	vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 8, 2, buf, C_CREAM);
+	snprintf(buf, sizeof(buf), "ROUND %d", g_round);
+	vb_text_sh(b, 8, 28, 1, buf, C_GREY);
+
+	/* intermission: big countdown */
+	if (g_phase == PH_INTERMISSION) {
+		vb_text_c(b, 200, 52, 3, "INTERMISSION", C_YELLOW, true);
+		snprintf(buf, sizeof(buf), "%d", secs);
+		vb_text_c(b, 200, 88, 8, buf, secs <= 3 ? C_RED : C_WHITE, true);
+		if (g_monster == 0) snprintf(buf, sizeof(buf), "YOU ARE THE MONSTER");
+		else                snprintf(buf, sizeof(buf), "BOT %d IS THE MONSTER - RUN!", g_monster);
+		vb_text_c(b, 200, 164, 2, buf, g_monster == 0 ? C_RED : C_CREAM, true);
+		vb_text_c(b, 200, 188, 1, "THE MONSTER IS RELEASED WHEN THE TIMER HITS 0", C_GREY, true);
+	}
+
+	/* you died */
+	if (dead) {
+		vb_text_c(b, 200, 60, 7, "YOU DIED", C_RED, true);
+		if (g_catcher > 0) snprintf(buf, sizeof(buf), "TORN APART BY BOT %d", g_catcher);
+		else               snprintf(buf, sizeof(buf), "YOU WERE TORN APART");
+		vb_text_c(b, 200, 130, 2, buf, C_CREAM, true);
+		if (g_phase == PH_RUNNING) snprintf(buf, sizeof(buf), "ROUND ENDS IN %d", (int)ceilf(fmaxf(4.0f - g_deadT, 0.0f)));
+		else                       snprintf(buf, sizeof(buf), "NEXT ROUND IN %d", secs);
+		vb_text_c(b, 200, 158, 2, buf, C_GREY, true);
+	} else if (g_phase == PH_END) {
+		if (g_msgTimer > 0) vb_text_c(b, 200, 92, 3, g_msg, C_YELLOW, true);
+		snprintf(buf, sizeof(buf), "NEXT ROUND IN %d", secs);
+		vb_text_c(b, 200, 136, 2, buf, C_CREAM, true);
+	} else if (g_msgTimer > 0) {
+		vb_text_c(b, 200, 176, 2, g_msg, C_YELLOW, true);
+	}
+
+	/* you are being held by the monster */
+	if (!dead && me->holder >= 0) {
+		vb_text_c(b, 200, 70, 3, "YOU ARE BEING HELD!", C_RED, true);
+		vb_bar(b, 120, 104, 160, 8, me->tear, C_RED);
+	}
+
+	/* you are the monster and hold somebody */
+	if (!dead && me->monster) {
+		int vi = me->hand[0].held >= 0 ? me->hand[0].held : me->hand[1].held;
+		if (vi >= 0) {
+			bool both = (me->hand[0].held == vi && me->hand[1].held == vi);
+			vb_text_c(b, 200, 190, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH BOTH HANDS TO RIP", C_CREAM, true);
+			vb_bar(b, 100, 216, 200, 9, g_act[vi].tear, C_RED);
+		}
+	}
+
+	if (g_calMsg[0]) vb_text_c(b, 200, 224, 1, g_calMsg, C_YELLOW, true);
+	vb_flush(b, g_hudStart);
+}
+
+/* ---------------------------------------------------------------------------
+ *  Bottom-screen menu (touch).  Layout constants are shared by drawing + input.
+ * ------------------------------------------------------------------------- */
 enum { ID_ARMSPEED, ID_REACH, ID_CSBOOST, ID_DEADZONE, ID_GYRO,
        ID_SCHEME, ID_AUTORESET, ID_SWAP, ID_DPAD, ID_FOV, ID_FUR, ID_CALIB };
 enum { UK_NONE, UK_SLIDER, UK_TOGGLE, UK_BUTTON };
 typedef struct { int kind; const char *label; int id; } UiItem;
 
-static const UiItem k_pages[3][5] = {
-	{ { UK_SLIDER, "Arm Speed", ID_ARMSPEED }, { UK_SLIDER, "Arm Reach", ID_REACH },
-	  { UK_SLIDER, "C-Stick Boost", ID_CSBOOST }, { UK_SLIDER, "Stick Deadzone", ID_DEADZONE },
-	  { UK_SLIDER, "Gyro Look", ID_GYRO } },
-	{ { UK_TOGGLE, "Ctrl Scheme", ID_SCHEME }, { UK_TOGGLE, "Arm Mode", ID_AUTORESET },
-	  { UK_TOGGLE, "Stick Swap", ID_SWAP }, { UK_TOGGLE, "D-Pad Turn", ID_DPAD }, { UK_NONE, "", 0 } },
-	{ { UK_TOGGLE, "Camera FOV", ID_FOV }, { UK_TOGGLE, "Hand Fur", ID_FUR },
-	  { UK_BUTTON, "Gyro Calib", ID_CALIB }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 } }
+#define UI_NPAGES   4
+#define UI_TAB_Y    38
+#define UI_TAB_H    24
+#define UI_TAB_STEP 77
+#define UI_ROW_Y0   68
+#define UI_ROW_STEP 30
+
+static const UiItem k_pages[UI_NPAGES][5] = {
+	{ { UK_SLIDER, "ARM SPEED", ID_ARMSPEED }, { UK_SLIDER, "ARM REACH", ID_REACH },
+	  { UK_SLIDER, "STICK BOOST", ID_CSBOOST }, { UK_SLIDER, "DEADZONE", ID_DEADZONE },
+	  { UK_SLIDER, "GYRO LOOK", ID_GYRO } },
+	{ { UK_TOGGLE, "CONTROLS", ID_SCHEME }, { UK_TOGGLE, "ARM MODE", ID_AUTORESET },
+	  { UK_TOGGLE, "STICKS", ID_SWAP }, { UK_TOGGLE, "D-PAD TURN", ID_DPAD }, { UK_NONE, "", 0 } },
+	{ { UK_TOGGLE, "FIELD OF VIEW", ID_FOV }, { UK_TOGGLE, "HAND FUR", ID_FUR },
+	  { UK_BUTTON, "GYRO SETUP", ID_CALIB }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 } },
+	{ { UK_NONE, "", 0 }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 }, { UK_NONE, "", 0 } }
 };
-static const int   k_pageCount[3] = { 5, 4, 3 };
-static const char *k_pageNames[3] = { "SLIDERS", "CONTROLS", "VISUALS" };
+static const int   k_pageCount[UI_NPAGES] = { 5, 4, 3, 0 };
+static const char *k_pageNames[UI_NPAGES] = { "ARMS", "INPUT", "VIEW", "HELP" };
 static const char *k_schemeNames[NUM_SCHEMES] = { "DUAL-STICK", "PAD+TOUCH", "ALT-TOUCH" };
 
 static int  g_page = 0;
 static bool g_menuOpen = false;     /* only used in the touch schemes */
 static int  g_touchOwner = 0;       /* 0 none, 1 arms, 2 menu         */
-static int  g_touchX = 0, g_touchY = 0;   /* last touch position (pixels)   */
+static int  g_touchX = 0, g_touchY = 0;
 
 static bool ui_visible(void) { return g_set.scheme == SCHEME_DUAL || g_menuOpen; }
 
-static int setting_max_for(int id) { return k_setMax[id]; }
-static int *setting_for(int id)      { return setting_slot(id); }
-
 static void ui_adjust(int id, int dir)
 {
-	if (id == ID_CALIB) { start_calibration(); return; }
-	int *p = setting_for(id);
-	int mx = setting_max_for(id), old = *p;
+	if (id == ID_CALIB) { start_calibration(); g_menuOpen = false; return; }
+	int *p = setting_slot(id);
+	int mx = k_setMax[id], old = *p;
 	if (id <= ID_GYRO) *p = clampi(*p + dir, 0, mx);                  /* sliders clamp */
 	else               *p = (*p + dir + (mx + 1)) % (mx + 1);         /* toggles cycle */
 	if (*p != old) mark_dirty();
@@ -1694,169 +2367,151 @@ static void ui_value(int id, char *out, size_t n)
 	case ID_REACH:    snprintf(out, n, "%.1fx", st_reach()); break;
 	case ID_CSBOOST:  snprintf(out, n, "%.2fx", st_csBoost()); break;
 	case ID_DEADZONE: snprintf(out, n, "%.2f", st_deadzone()); break;
-	case ID_GYRO:     if (g_set.gyro == 0) snprintf(out, n, "OFF (0.0x)"); else snprintf(out, n, "%.2fx", st_gyro()); break;
+	case ID_GYRO:     if (g_set.gyro == 0) snprintf(out, n, "OFF"); else snprintf(out, n, "%.2fx", st_gyro()); break;
 	case ID_SCHEME:   snprintf(out, n, "%s", k_schemeNames[g_set.scheme]); break;
-	case ID_AUTORESET: snprintf(out, n, "%s", g_set.autoReset ? "AUTO-RESET" : "MANUAL"); break;
-	case ID_SWAP:     snprintf(out, n, "%s", g_set.stickSwap ? "SWAPPED L=C-Stk R=Pad" : "NORMAL L=Pad R=C-Stk"); break;
-	case ID_DPAD:     snprintf(out, n, "%s", g_set.dpadMode == DPAD_SMOOTH ? "SMOOTH" : (g_set.dpadMode == DPAD_SNAP45 ? "SNAP 45deg" : "SNAP 90deg")); break;
-	case ID_FOV:      snprintf(out, n, "%s", g_set.fovMode == FOV_NORMAL ? "75deg NORMAL" : (g_set.fovMode == FOV_WIDE ? "95deg WIDE" : "DYNAMIC")); break;
+	case ID_AUTORESET: snprintf(out, n, "%s", g_set.autoReset ? "AUTO RESET" : "MANUAL"); break;
+	case ID_SWAP:     snprintf(out, n, "%s", g_set.stickSwap ? "SWAPPED" : "NORMAL"); break;
+	case ID_DPAD:     snprintf(out, n, "%s", g_set.dpadMode == DPAD_SMOOTH ? "SMOOTH" : (g_set.dpadMode == DPAD_SNAP45 ? "SNAP 45" : "SNAP 90")); break;
+	case ID_FOV:      snprintf(out, n, "%s", g_set.fovMode == FOV_NORMAL ? "75 NORMAL" : (g_set.fovMode == FOV_WIDE ? "95 WIDE" : "DYNAMIC")); break;
 	case ID_FUR:      snprintf(out, n, "%s", k_furNames[g_set.furSkin]); break;
 	default:          snprintf(out, n, "TAP TO START"); break;
 	}
 }
 
-/* Tap at console cell (col,row) while the menu is visible */
-static void ui_tap(int col, int row)
+/* tap at pixel (px,py) while the menu is visible */
+static void ui_tap(int px, int py)
 {
-	if (row >= 9 && row <= 11) {                                       /* page strip */
-		if (col <= 6)       g_page = (g_page + 2) % 3;
-		else if (col >= 32) g_page = (g_page + 1) % 3;
+	if (py >= UI_TAB_Y && py < UI_TAB_Y + UI_TAB_H + 4) {
+		int t = (px - 6) / UI_TAB_STEP;
+		if (px >= 6 && t >= 0 && t < UI_NPAGES) g_page = t;
 		return;
 	}
-	if (row < 12) return;
-	int idx = (row - 12) / 3;
+	if (py < UI_ROW_Y0) return;
+	int idx = (py - UI_ROW_Y0) / UI_ROW_STEP;
 	if (idx >= k_pageCount[g_page]) return;
 	const UiItem *it = &k_pages[g_page][idx];
 	if (it->kind == UK_SLIDER) {
-		if (col >= 26 && col < 32)  ui_adjust(it->id, -1);
-		else if (col >= 32)         ui_adjust(it->id, +1);
+		if (px >= 140 && px < 230) ui_adjust(it->id, -1);
+		else if (px >= 230)        ui_adjust(it->id, +1);
 	} else if (it->kind == UK_TOGGLE || it->kind == UK_BUTTON) {
 		ui_adjust(it->id, +1);
 	}
 }
 
-static bool in_menu_button(int col, int row)       /* [SETTINGS] / [CLOSE] in the top-right */
+static bool in_menu_button(int px, int py)         /* MENU / CLOSE at the top right */
 {
-	return g_set.scheme != SCHEME_DUAL && row <= 3 && col >= 25;
+	return g_set.scheme != SCHEME_DUAL && px >= 222 && py < 32;
 }
 
-static void g_clear(void)
+static void ui_build(void)
 {
-	for (int r = 0; r < GRID_H; r++) {
-		memset(g_grid[r], ' ', GRID_W);
-		g_grid[r][GRID_W] = 0;
-		g_rowSgr[r] = 0;
-	}
-}
-
-static void g_put(int r, int c, const char *s)
-{
-	if (r < 0 || r >= GRID_H) return;
-	for (; *s && c < GRID_W; s++, c++)
-		if (c >= 0) g_grid[r][c] = *s;
-}
-
-static void g_putf(int r, int c, const char *fmt, ...)
-{
+	VBuf *b = &g_uiB;
+	vb_init(b, g_uiStart, UI_VERTS);
 	char buf[64];
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(buf, sizeof(buf), fmt, ap);
-	va_end(ap);
-	g_put(r, c, buf);
-}
+	const Actor *me = &g_act[0];
 
-static void g_box(int r0, int c0, int r1, int c1)
-{
-	for (int c = c0 + 1; c < c1; c++) { g_grid[r0][c] = '-'; g_grid[r1][c] = '-'; }
-	for (int r = r0 + 1; r < r1; r++) { g_grid[r][c0] = '|'; g_grid[r][c1] = '|'; }
-	g_grid[r0][c0] = g_grid[r0][c1] = g_grid[r1][c0] = g_grid[r1][c1] = '+';
-}
-
-static const char *hand_state(int h)
-{
-	if (g_hand[h].heldBot >= 0) return "HOLDING";
-	if (g_hand[h].grabbed) return "WALL_GRAB";
-	if (g_hand[h].contact) return "SURFACE";
-	return "FREE";
-}
-
-static void draw_telemetry(void)
-{
-	int alive = count_runners();
-	g_box(0, 0, 8, 38);
-	if (g_monster == 0) g_put(1, 2, "RND   MONSTER: YOU");
-	else                g_putf(1, 2, "RND   MONSTER: BOT %d", g_monster);
-	g_putf(1, 6, "%-2d", g_round);
-	if (g_phase == PH_INTERMISSION) g_putf(2, 2, "MONSTER FREE IN %d", (int)ceilf(g_phaseT));
-	else if (g_phase == PH_RUNNING) g_putf(2, 2, "TIME %2d  RUNNERS %d", (int)ceilf(g_phaseT), alive);
-	else                            g_put(2, 2, "ROUND OVER");
-	g_putf(3, 2, "YOU: %-8s W%d L%d", g_monster == 0 ? "MONSTER" : (g_playerAlive ? "RUNNER" : "GHOST"), g_wins, g_losses);
-	g_putf(4, 2, "VEL %+4.1f %+4.1f %+4.1f", g_vel.x, g_vel.y, g_vel.z);
-	g_putf(5, 2, "L:%-9s R:%-9s", hand_state(0), hand_state(1));
-	g_putf(6, 2, "GYRO P%+4.0f Y%+4.0f RAW %+3.0f", g_pitch / DEG2RAD, g_yaw / DEG2RAD, g_gyroC[g_yawAxis]);
-	g_putf(4, 28, "ARM %s", g_set.autoReset ? "AUTO" : "MAN");
-	if (g_msgTimer > 0)      g_put(7, 2, g_msg);
-	else if (g_calMsg[0])    g_put(7, 2, g_calMsg);
-	else                     g_put(7, 2, g_saveStatus);
-	if (g_set.scheme != SCHEME_DUAL) {              /* big top-right toggle for touch schemes */
-		g_put(1, 26, "############");
-		g_put(2, 26, g_menuOpen ? "# [CLOSE]  #" : "#[SETTINGS]#");
-		g_put(3, 26, "############");
+	/* header */
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	snprintf(buf, sizeof(buf), "ROUND %d", g_round);
+	vb_text(b, 8, 4, 2, buf, C_YELLOW);
+	{
+		const char *role = !me->alive ? "OUT" : (g_monster == 0 ? "MONSTER" : "RUNNER");
+		Col rc = !me->alive ? C_GREY : (g_monster == 0 ? C_RED : C_GREEN);
+		float w = (float)text_w(role, 1) + 10.0f;
+		vb_rect(b, 104, 5, w, 14, rc);
+		vb_text(b, 109, 9, 1, role, (Col){ 0.05f, 0.04f, 0.02f, 1.0f });
 	}
-}
-
-static void draw_menu(void)
-{
-	g_box(9, 0, 11, 4);   g_put(10, 2, "<");
-	g_box(9, 34, 11, 38); g_put(10, 36, ">");
-	g_putf(10, 8, "PAGE %d/3  %s", g_page + 1, k_pageNames[g_page]);
-	for (int i = 0; i < k_pageCount[g_page]; i++) {
-		const UiItem *it = &k_pages[g_page][i];
-		int r0 = 12 + 3 * i, rc = r0 + 1;
-		char val[32];
-		g_box(r0, 0, r0 + 2, 38);
-		g_put(rc, 2, it->label);
-		ui_value(it->id, val, sizeof(val));
-		if (it->kind == UK_SLIDER) {
-			g_put(rc, 17, val);
-			g_put(rc, 27, "[ - ]");
-			g_put(rc, 33, "[ + ]");
-		} else if (it->kind == UK_TOGGLE) {
-			g_put(rc, 16, val);
-			g_put(rc, 37, ">");
-		} else {
-			g_put(rc, 16, "[ TAP TO START ]");
-		}
-	}
-}
-
-static void draw_touchzone(void)
-{
-	g_box(9, 0, 29, 38);
-	if (g_set.scheme == SCHEME_ALTTOUCH) {
-		for (int r = 10; r < 29; r++) g_grid[r][19] = '|';
-		g_put(11, 5, "LEFT HAND");  g_put(11, 24, "RIGHT HAND");
-		g_put(13, 3, "slap / swipe here");  g_put(13, 22, "slap / swipe here");
+	int secs = (int)ceilf(g_phaseT);
+	if (secs < 0) secs = 0;
+	if (g_phase == PH_INTERMISSION)  snprintf(buf, sizeof(buf), "INTERMISSION  MONSTER FREE IN %d", secs);
+	else if (g_phase == PH_RUNNING)  snprintf(buf, sizeof(buf), "TIME %d:%02d   RUNNERS LEFT %d", secs / 60, secs % 60, count_runners());
+	else                             snprintf(buf, sizeof(buf), "ROUND OVER  NEXT IN %d", secs);
+	vb_text(b, 8, 23, 1, buf, C_CREAM);
+	if (g_set.scheme != SCHEME_DUAL) {
+		vb_rect(b, 222, 4, 92, 24, g_menuOpen ? C_PANEL2 : C_YELLOW);
+		vb_text_c(b, 268, 8, 2, g_menuOpen ? "CLOSE" : "MENU", g_menuOpen ? C_CREAM : (Col){ 0.05f, 0.04f, 0.02f, 1.0f }, false);
 	} else {
-		g_putf(11, 2, "Touch screen = %s hand", g_set.stickSwap ? "LEFT" : "RIGHT");
-		g_putf(13, 2, "Circle Pad   = %s hand", g_set.stickSwap ? "RIGHT" : "LEFT");
+		snprintf(buf, sizeof(buf), "W %d  L %d", g_wins, g_losses);
+		vb_text(b, 314.0f - (float)text_w(buf, 2), 10, 2, buf, C_CREAM);
 	}
-	g_put(20, 2, "L+ZL / R+ZR: that hand GRABS");
-	g_put(21, 2, "A: both hands grab");
-	g_put(22, 2, "Monster: grab + hold = rip apart");
-	g_put(23, 2, "D-Pad: turn, look up / down");
-	g_put(24, 2, "L/ZL, R/ZR : hand up / down");
-	g_put(25, 2, "Touch a wall: you stick a little");
-	g_put(26, 2, "B: respawn   SELECT: recenter");
-	g_put(27, 2, "X(hold): scheme   Y: arm mode");
-	g_put(28, 2, "tap [SETTINGS] for options");
-	if (g_touchOwner == 1) {                                 /* live finger marker */
-		int c = clampi(g_touchX / 8, 1, 37), r = clampi(g_touchY / 8, 10, 28);
-		g_grid[r][c] = 'O';
-	}
-}
 
-static void ui_render(void)
-{
-	g_clear();
-	draw_telemetry();
-	if (ui_visible()) draw_menu(); else draw_touchzone();
-	for (int r = 0; r < GRID_H; r++) {
-		if (g_rowSgr[r]) printf("\x1b[%d;1H\x1b[3%cm%s\x1b[0m", r + 1, g_rowSgr[r], g_grid[r]);
-		else             printf("\x1b[%d;1H%s", r + 1, g_grid[r]);
+	if (ui_visible()) {
+		/* tabs */
+		for (int i = 0; i < UI_NPAGES; i++) {
+			float x = 6.0f + (float)(i * UI_TAB_STEP);
+			bool sel = (i == g_page);
+			vb_rect(b, x, UI_TAB_Y, 73, UI_TAB_H, sel ? C_YELLOW : C_PANEL);
+			vb_text_c(b, x + 36.5f, UI_TAB_Y + 5, 2, k_pageNames[i], sel ? (Col){ 0.05f, 0.04f, 0.02f, 1.0f } : C_GREY, false);
+		}
+		/* rows */
+		for (int i = 0; i < k_pageCount[g_page]; i++) {
+			const UiItem *it = &k_pages[g_page][i];
+			if (it->kind == UK_NONE) continue;
+			float y = (float)(UI_ROW_Y0 + i * UI_ROW_STEP);
+			char val[32];
+			ui_value(it->id, val, sizeof(val));
+			vb_rect(b, 6, y, 308, 28, C_PANEL);
+			vb_text(b, 14, y + 7, 2, it->label, C_CREAM);
+			if (it->kind == UK_SLIDER) {
+				vb_rect(b, 150, y + 2, 40, 24, C_PANEL2);
+				vb_text_c(b, 170, y + 2, 3, "-", C_YELLOW, false);
+				vb_rect(b, 270, y + 2, 40, 24, C_PANEL2);
+				vb_text_c(b, 290, y + 2, 3, "+", C_YELLOW, false);
+				vb_text_c(b, 230, y + 5, 2, val, C_WHITE, false);
+				int *p = setting_slot(it->id);
+				float frac = (float)*p / (float)k_setMax[it->id];
+				vb_rect(b, 196, y + 23, 68, 3, (Col){ 0.10f, 0.09f, 0.05f, 1.0f });
+				vb_rect(b, 196, y + 23, 68.0f * frac, 3, C_YELLOW);
+			} else {
+				vb_rect(b, 150, y + 2, 160, 24, C_PANEL2);
+				if (it->kind == UK_TOGGLE) {
+					vb_text_c(b, 226, y + 7, 2, val, C_WHITE, false);
+					vb_text(b, 298, y + 7, 2, ">", C_YELLOW);
+				} else {
+					vb_text_c(b, 230, y + 7, 2, "TAP TO START", C_YELLOW, false);
+				}
+			}
+		}
+		if (g_page == 3) {                                   /* help page */
+			static const char *k_help[] = {
+				"GYRO + D-PAD ........ LOOK",
+				"L/ZL  R/ZR .......... HAND UP/DOWN",
+				"L+ZL OR R+ZR ........ THAT HAND GRABS",
+				"A ................... BOTH HANDS GRAB",
+				"B RESPAWN   START EXIT",
+				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
+				"HOLD X: CONTROLS   Y: ARM MODE",
+				"MONSTER: GRAB A RUNNER AND HOLD.",
+				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
+				"ARMS APART TO RIP THEM. HOLDING IS SAFE."
+			};
+			for (int i = 0; i < 10; i++) vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, k_help[i], i >= 7 ? C_YELLOW : C_CREAM);
+		}
+	} else {
+		/* touch pad */
+		vb_rect(b, 6, 40, 308, 180, C_PANEL);
+		vb_rect(b, 6, 40, 308, 2, C_PANEL2); vb_rect(b, 6, 218, 308, 2, C_PANEL2);
+		vb_rect(b, 6, 40, 2, 180, C_PANEL2); vb_rect(b, 312, 40, 2, 180, C_PANEL2);
+		if (g_set.scheme == SCHEME_ALTTOUCH) {
+			vb_rect(b, 159, 42, 2, 176, C_PANEL2);
+			vb_text_c(b, 83, 112, 2, "LEFT HAND", C_CREAM, false);
+			vb_text_c(b, 237, 112, 2, "RIGHT HAND", C_CREAM, false);
+			vb_text_c(b, 83, 134, 1, "SLAP / SWIPE HERE", C_GREY, false);
+			vb_text_c(b, 237, 134, 1, "SLAP / SWIPE HERE", C_GREY, false);
+		} else {
+			snprintf(buf, sizeof(buf), "TOUCH = %s HAND", g_set.stickSwap ? "LEFT" : "RIGHT");
+			vb_text_c(b, 160, 108, 2, buf, C_CREAM, false);
+			snprintf(buf, sizeof(buf), "CIRCLE PAD = %s HAND", g_set.stickSwap ? "RIGHT" : "LEFT");
+			vb_text_c(b, 160, 134, 1, buf, C_GREY, false);
+		}
+		if (g_touchOwner == 1) vb_rect(b, (float)clampi(g_touchX, 8, 306) - 5, (float)clampi(g_touchY, 42, 214) - 5, 10, 10, C_YELLOW);
 	}
-	gfxFlushBuffers();
+
+	/* footer */
+	vb_text(b, 6, 224, 1, "HOLD X: CONTROLS  Y: ARM MODE  SELECT: RECENTER", C_GREY);
+	vb_text(b, 6, 232, 1, g_calMsg[0] ? g_calMsg : g_saveStatus, g_calMsg[0] ? C_YELLOW : C_GREY);
+	vb_flush(b, g_uiStart);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1904,7 +2559,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	} else { g_xHold = 0.0f; g_xFired = false; }
 
 	/* SELECT: tap = recenter, hold 1.5 s = calibrate gyro */
-	if (down & KEY_SELECT) { g_yaw = 0.0f; g_pitch = 0.0f; }
+	if (down & KEY_SELECT) { g_act[0].yaw = 0.0f; g_act[0].pitch = 0.0f; }
 	if (held & KEY_SELECT) {
 		g_selHold += DT;
 		if (g_selHold >= 1.5f && !g_selFired && g_calStage == 0) { start_calibration(); g_selFired = true; }
@@ -1949,9 +2604,9 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 
 	/* who owns a new touch: the menu button / menu, or the arms */
 	if (down & KEY_TOUCH) {
-		int col = tp.px / 8, row = tp.py / 8;
-		if (in_menu_button(col, row))   { g_menuOpen = !g_menuOpen; g_touchOwner = 2; }
-		else if (ui_visible())          { ui_tap(col, row);        g_touchOwner = 2; }
+		int px = tp.px, py = tp.py;
+		if (in_menu_button(px, py))     { g_menuOpen = !g_menuOpen; g_touchOwner = 2; }
+		else if (ui_visible())          { ui_tap(px, py);          g_touchOwner = 2; }
 		else                            { g_touchOwner = 1; }
 	}
 	if (!touching) g_touchOwner = 0;
@@ -1992,6 +2647,11 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 static int uLoc_mvp, uLoc_tint;
 static const float k_white[4] = { 1, 1, 1, 1 };
 
+static V3    g_camEye;                      /* where the camera is this frame (you, or the spectator view) */
+static float g_camYaw, g_camPitch;
+static V3    g_specPos;
+static bool  g_specInit = false;
+
 static void draw_range(const M4 *mvp, int tex, int first, int count, const float tint[4])
 {
 	if (count <= 0) return;
@@ -2009,7 +2669,7 @@ static void draw_cube(const M4 *vp, const M4 *model, int tex, const float tint[4
 	draw_range(&mvp, tex, g_cubeStart, 36, tint);
 }
 
-/* Blob shadow on the surface under p (works on the ramp too) */
+/* Blob shadow on the surface under p (works on the ramps too) */
 static void draw_shadow(const M4 *vp, V3 p, float radius, float strength)
 {
 	float gy;
@@ -2040,19 +2700,17 @@ static void draw_vignette(float intensity, float r, float g, float b, float fovD
 	draw_range(&mvp, T_WHITE, g_ringStart, 24, tint);
 }
 
-/* colour overlay for hand state: 0 none, 1 touching, 2 hanging on a surface, 3 monster / holding a runner */
-static int hand_visual_state(int h)
+/* a pixel-coordinate layer (x right, y down) drawn flat at distance `focal` */
+static void draw_layer(const M4 *proj, float focal, float fovDeg, float pxW, float pxH, int start, int count)
 {
-	if (g_hand[h].grabbed) return 2;
-	if (g_hand[h].heldBot >= 0) return 3;
-	if (g_hand[h].contact) return 1;
-	if (g_monster == 0 && g_playerAlive) return 3;       /* monster hands glow red */
-	return 0;
+	if (count <= 0) return;
+	float hh = focal * tanf(0.5f * fovDeg * DEG2RAD);
+	float s = 2.0f * hh / pxH;
+	M4 model = m4_basis(v3(s, 0, 0), v3(0, -s, 0), v3(0, 0, 1), v3(-0.5f * pxW * s, 0.5f * pxH * s, -focal));
+	M4 mvp = m4_mul(proj, &model);
+	draw_range(&mvp, T_FONT, start, count, k_white);
 }
 
-/* Two-bone arm: where the elbow sits for a shoulder S and a hand H.  The elbow
- * bends down and outward, so folding the arm (hand near the shoulder, or
- * swinging behind the body) looks like a real arm instead of a spinning stick. */
 static void draw_sphere(const M4 *vp, V3 c, float radius, int tex, const float tint[4])
 {
 	M4 m = m4_basis(v3(2.0f * radius, 0, 0), v3(0, 2.0f * radius, 0), v3(0, 0, 2.0f * radius), c);
@@ -2075,67 +2733,80 @@ static void draw_limb(const M4 *vp, V3 a, V3 b, float thick, int tex, const floa
 	draw_cube(vp, &m, tex, tint);
 }
 
-/* elbow for a bot arm (shoulder S, hand H, segment length seg) */
-static V3 elbow_gen(V3 S, V3 H, float seg, V3 out, V3 fwd)
+/* hand colour shell: 0 none, 1 touching, 2 hanging on a surface, 3 monster / holding someone */
+static int hand_vstate(const Actor *a, int e, int h)
 {
-	V3 d = v3sub(H, S);
-	float dist = v3len(d);
-	if (dist >= 1.998f * seg) return v3mul(v3add(S, H), 0.5f);
-	V3 axis = (dist > 1e-4f) ? v3mul(d, 1.0f / dist) : fwd;
-	V3 pole = v3sub(v3add(v3mul(out, 0.6f), v3(0, -1.0f, 0)), v3mul(fwd, 0.3f));
-	V3 perp = v3sub(pole, v3mul(axis, v3dot(pole, axis)));
-	if (v3len(perp) < 0.05f) perp = v3sub(out, v3mul(axis, v3dot(out, axis)));
-	perp = v3norm(perp);
-	float half = 0.5f * dist;
-	return v3add(v3add(S, v3mul(axis, half)), v3mul(perp, sqrtf(fmaxf(seg * seg - half * half, 0.0f))));
+	if (a->hand[h].grabbed) return 2;
+	if (a->hand[h].held >= 0) return 3;
+	if (a->monster) return 3;
+	if (e == 0 && a->hand[h].contact) return 1;
+	return 0;
 }
 
-static void bot_parts(const Bot *b, V3 *body, V3 *head, V3 sh[2], V3 hand[2], V3 el[2])
+static const float k_state[4][4] = {
+	{ 0, 0, 0, 0 },
+	{ 1.00f, 0.95f, 0.15f, 0.50f },     /* yellow : touching a surface         */
+	{ 1.00f, 0.50f, 0.05f, 0.60f },     /* orange : hanging on a surface       */
+	{ 1.00f, 0.10f, 0.05f, 0.45f }      /* red    : monster / holding someone  */
+};
+
+/* The same player model for everybody: body, head, jointed arms, round hands.
+ * You see your own body from the inside (no head) so the camera stays clear. */
+static void draw_actor(const M4 *vp, int e)
 {
-	V3 f = b->dir, r = v3(-f.z, 0, f.x);
-	float ph = b->walk, bob = 0.04f * sinf(ph * 2.0f);
-	*body = v3add(b->p, v3(0, 0.62f + bob, 0));
-	*head = v3add(*body, v3add(v3mul(f, 0.24f), v3(0, 0.30f, 0)));
-	for (int s = 0; s < 2; s++) {
-		float sg = (s == 0) ? -1.0f : 1.0f, a = ph + (s == 0 ? 0.0f : PI_F), swing = sinf(a);
-		sh[s] = v3add(*body, v3add(v3mul(r, 0.30f * sg), v3(0, 0.10f, 0)));
-		hand[s] = v3add(b->p, v3add(v3mul(r, 0.38f * sg),
-		                 v3add(v3mul(f, 0.42f * swing), v3(0, 0.12f + 0.22f * fmaxf(0.0f, cosf(a)), 0))));
-		el[s] = elbow_gen(sh[s], hand[s], 0.42f, v3mul(r, sg), f);
+	const Actor *a = &g_act[e];
+	if (!a->alive) return;
+	const bool self = (e == 0);
+	const int fur = T_FUR0 + a->skin;
+	const float k = a->monster ? 1.25f : 1.0f;
+	V3 f = yaw_rot(v3(0, 0, 1), a->yaw), r = yaw_rot(v3(1, 0, 0), a->yaw);
+	V3 torso = v3add(a->pos, v3(0, -0.24f, 0));
+	draw_sphere(vp, torso, 0.26f * (self ? 1.0f : k), fur, k_white);
+	if (!self) {
+		V3 head = v3add(a->pos, v3add(v3mul(f, 0.08f * k), v3(0, 0.20f * k, 0)));
+		draw_sphere(vp, head, 0.16f * k, fur, k_white);
+		if (a->monster) {                                   /* glowing eyes */
+			static const float yel[4] = { 1.0f, 0.95f, 0.1f, 1.0f };
+			for (int s = -1; s <= 1; s += 2)
+				draw_sphere(vp, v3add(head, v3add(v3mul(f, 0.13f * k), v3add(v3mul(r, 0.065f * (float)s * k), v3(0, 0.03f, 0)))), 0.04f * k, T_WHITE, yel);
+		}
+	}
+	const float hk = a->monster ? 1.25f : 1.0f;
+	for (int h = 0; h < 2; h++) {
+		V3 S = shoulder_pos(a, h), E = a->hand[h].elbow, H = a->hand[h].H;
+		float fist = a->hand[h].grabbed ? 0.85f : 1.0f;
+		draw_limb(vp, S, E, 0.075f * hk, fur, k_white);
+		draw_limb(vp, E, H, 0.065f * hk, fur, k_white);
+		draw_sphere(vp, E, ELBOW_R * hk, fur, k_white);
+		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk, fur, k_white);
 	}
 }
 
-static void draw_bot(const M4 *vp, const Bot *b)
+static void draw_actor_overlay(const M4 *vp, int e)
 {
-	V3 body, head, sh[2], hand[2], el[2];
-	bot_parts(b, &body, &head, sh, hand, el);
-	const int fur = T_FUR0 + b->skin;
-	float k = b->monster ? 1.25f : 1.0f;
-	draw_sphere(vp, body, 0.30f * k, fur, k_white);
-	draw_sphere(vp, head, 0.17f * k, fur, k_white);
-	for (int s = 0; s < 2; s++) {
-		draw_limb(vp, sh[s], el[s], 0.085f * k, fur, k_white);
-		draw_limb(vp, el[s], hand[s], 0.075f * k, fur, k_white);
-		draw_sphere(vp, hand[s], 0.12f * k, fur, k_white);
+	const Actor *a = &g_act[e];
+	if (!a->alive) return;
+	const bool self = (e == 0);
+	const float k = a->monster ? 1.25f : 1.0f;
+	V3 f = yaw_rot(v3(0, 0, 1), a->yaw);
+	if (a->monster || a->holder >= 0) {
+		float al = a->monster ? 0.38f : 0.25f + 0.5f * a->tear;
+		float tint[4] = { a->monster ? 1.0f : 0.85f, a->monster ? 0.10f : 0.0f, 0.05f, al };
+		draw_sphere(vp, v3add(a->pos, v3(0, -0.24f, 0)), 0.26f * (self ? 1.0f : k) * 1.07f, T_WHITE, tint);
+		if (!self) draw_sphere(vp, v3add(a->pos, v3add(v3mul(f, 0.08f * k), v3(0, 0.20f * k, 0))), 0.16f * k * 1.07f, T_WHITE, tint);
 	}
-	if (b->monster) {                                   /* glowing eyes */
-		static const float yel[4] = { 1.0f, 0.95f, 0.1f, 1.0f };
-		V3 f = b->dir, r = v3(-f.z, 0, f.x);
-		for (int s = -1; s <= 1; s += 2)
-			draw_sphere(vp, v3add(head, v3add(v3mul(f, 0.15f * k), v3add(v3mul(r, 0.07f * s * k), v3(0, 0.03f, 0)))), 0.04f * k, T_WHITE, yel);
+	const float hk = a->monster ? 1.25f : 1.0f;
+	for (int h = 0; h < 2; h++) {
+		int st = hand_vstate(a, e, h);
+		if (st == 0) continue;
+		float fist = (st == 2) ? 0.85f : 1.0f;
+		float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
+		V3 S = shoulder_pos(a, h), E = a->hand[h].elbow, H = a->hand[h].H;
+		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk * 1.07f, T_WHITE, k_state[st]);
+		draw_limb(vp, S, E, 0.085f * hk, T_WHITE, tint);
+		draw_limb(vp, E, H, 0.075f * hk, T_WHITE, tint);
+		draw_sphere(vp, E, ELBOW_R * hk * 1.12f, T_WHITE, tint);
 	}
-}
-
-static void draw_bot_overlay(const M4 *vp, const Bot *b)
-{
-	if (!b->monster && !b->injured) return;
-	V3 body, head, sh[2], hand[2], el[2];
-	bot_parts(b, &body, &head, sh, hand, el);
-	float k = b->monster ? 1.25f : 1.0f;
-	float tint[4] = { b->monster ? 1.0f : 0.8f, b->monster ? 0.10f : 0.0f, 0.05f, 0.40f };
-	draw_sphere(vp, body, 0.30f * k * 1.06f, T_WHITE, tint);
-	draw_sphere(vp, head, 0.17f * k * 1.06f, T_WHITE, tint);
-	for (int s = 0; s < 2; s++) draw_sphere(vp, hand[s], 0.12f * k * 1.08f, T_WHITE, tint);
 }
 
 static void draw_gib(const M4 *vp, const Gib *g)
@@ -2150,75 +2821,73 @@ static void draw_gib(const M4 *vp, const Gib *g)
 	}
 }
 
+/* your camera, or (after you were ripped apart) a chase view of the monster */
+static void update_camera(void)
+{
+	const Actor *me = &g_act[0];
+	if (me->alive) {
+		g_camEye = v3(me->pos.x, me->pos.y + EYE_UP, me->pos.z);
+		g_camYaw = me->yaw;
+		g_camPitch = me->pitch;
+		g_specInit = false;
+		return;
+	}
+	int tgt = -1;
+	if (g_monster != 0 && g_act[g_monster].alive) tgt = g_monster;
+	else for (int i = 1; i < NUM_ACTORS; i++) if (g_act[i].alive) { tgt = i; break; }
+	V3 tp = (tgt >= 0) ? g_act[tgt].pos : me->pos;
+	float tyaw = (tgt >= 0) ? g_act[tgt].yaw : me->yaw;
+	V3 want = v3add(v3sub(tp, v3mul(yaw_rot(v3(0, 0, 1), tyaw), 2.8f)), v3(0, 1.4f, 0));
+	if (!g_specInit) { g_specPos = want; g_specInit = true; }
+	g_specPos = v3add(g_specPos, v3mul(v3sub(want, g_specPos), 0.06f));
+	resolve_sphere(&g_specPos, 0.3f, NULL);
+	V3 d = v3sub(v3add(tp, v3(0, 0.1f, 0)), g_specPos);
+	g_camYaw = atan2f(-d.x, -d.z);
+	g_camPitch = atan2f(d.y, sqrtf(d.x * d.x + d.z * d.z));
+	g_camEye = g_specPos;
+}
+
 static void render_scene(void)
 {
-	V3 eye = v3(g_pos.x, g_pos.y + EYE_UP, g_pos.z);
+	V3 eye = g_camEye;
 	if (g_shake > 0.0f) {                                           /* camera shake */
 		float a = g_shake * 0.06f;
 		eye = v3add(eye, v3(sinf(g_time * 47.0f) * a, sinf(g_time * 61.0f) * a, sinf(g_time * 53.0f) * a));
 	}
-	M4 view = make_view(eye, g_yaw, g_pitch);
+	M4 view = make_view(eye, g_camYaw, g_camPitch);
 	M4 vp = m4_mul(&g_proj, &view);
 
 	/* static world, grouped by texture */
 	for (int t = 0; t < NUM_TEX; t++)
 		draw_range(&vp, t, g_texStart[t], g_texCount[t], k_white);
 
-	/* drop shadows under hands and bots (blended, no depth writes) */
+	/* drop shadows under bodies and your hands (blended, no depth writes) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-	for (int h = 0; h < 2; h++) draw_shadow(&vp, g_hand[h].H, 0.16f, 0.55f);
-	for (int i = 0; i < NUM_BOTS; i++)
-		if (g_bot[i].alive && v3len(v3sub(g_bot[i].p, g_pos)) < 20.0f) draw_shadow(&vp, v3add(g_bot[i].p, v3(0, 0.3f, 0)), 0.35f, 0.6f);
+	if (g_act[0].alive) for (int h = 0; h < 2; h++) draw_shadow(&vp, g_act[0].hand[h].H, 0.16f, 0.55f);
+	for (int i = 0; i < NUM_ACTORS; i++)
+		if (g_act[i].alive && v3len(v3sub(g_act[i].pos, g_camEye)) < 24.0f) draw_shadow(&vp, g_act[i].pos, 0.35f, 0.6f);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 
-	/* bots + torn-apart pieces */
-	for (int i = 0; i < NUM_BOTS; i++)
-		if (g_bot[i].alive && v3len(v3sub(g_bot[i].p, g_pos)) < 30.0f) draw_bot(&vp, &g_bot[i]);
+	/* everybody (including you) + torn-apart pieces */
+	for (int i = 0; i < NUM_ACTORS; i++)
+		if (i == 0 || v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f) draw_actor(&vp, i);
 	for (int i = 0; i < MAX_GIBS; i++)
 		if (g_gib[i].on) draw_gib(&vp, &g_gib[i]);
 
-	/* your arms: shoulder -> elbow -> round hand */
-	const int fur = T_FUR0 + g_set.furSkin;
-	V3 S[2];
-	const float mk = (g_monster == 0 && g_playerAlive) ? 1.25f : 1.0f;   /* monster hands are bigger */
-	for (int h = 0; h < 2; h++) {
-		S[h] = shoulder_pos(h);
-		V3 E = g_hand[h].elbow, H = g_hand[h].H;
-		float fist = (hand_visual_state(h) == 2) ? 0.85f : 1.0f;        /* closed fist when hanging on */
-		draw_limb(&vp, S[h], E, 0.075f, fur, k_white);
-		draw_limb(&vp, E, H, 0.065f, fur, k_white);
-		draw_sphere(&vp, E, ELBOW_R, fur, k_white);
-		draw_sphere(&vp, H, HAND_R * 1.15f * fist * mk, fur, k_white);
-	}
-
 	/* colour shells (blended over the fur) */
-	static const float k_state[4][4] = {
-		{ 0, 0, 0, 0 },
-		{ 1.00f, 0.95f, 0.15f, 0.50f },     /* yellow : touching a surface        */
-		{ 1.00f, 0.50f, 0.05f, 0.60f },     /* orange : hanging on a surface      */
-		{ 1.00f, 0.10f, 0.05f, 0.45f }      /* red    : monster / holding a runner */
-	};
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-	for (int i = 0; i < NUM_BOTS; i++)
-		if (g_bot[i].alive && v3len(v3sub(g_bot[i].p, g_pos)) < 30.0f) draw_bot_overlay(&vp, &g_bot[i]);
-	for (int h = 0; h < 2; h++) {
-		int st = hand_visual_state(h);
-		if (st == 0) continue;
-		float fist = (st == 2) ? 0.85f : 1.0f;
-		float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
-		V3 E = g_hand[h].elbow, H = g_hand[h].H;
-		draw_sphere(&vp, H, HAND_R * 1.15f * fist * mk * 1.07f, T_WHITE, k_state[st]);
-		draw_limb(&vp, S[h], E, 0.085f, T_WHITE, tint);
-		draw_limb(&vp, E, H, 0.075f, T_WHITE, tint);
-		draw_sphere(&vp, E, ELBOW_R * 1.12f, T_WHITE, tint);
-	}
+	for (int i = 0; i < NUM_ACTORS; i++)
+		if (i == 0 || v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f) draw_actor_overlay(&vp, i);
 
 	/* screen-edge vignettes (no depth test) */
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	draw_vignette(g_slap * 0.85f, 1.0f, 0.93f, 0.85f, g_fovCur);                       /* hard slap       */
 	draw_vignette(g_hurt * 0.95f, 0.80f, 0.02f, 0.02f, g_fovCur);                      /* torn apart      */
-	if (g_monster == 0 && g_playerAlive)                                               /* you are monster */
+	if (g_monster == 0 && g_act[0].alive)                                              /* you are monster */
 		draw_vignette(0.22f + 0.08f * sinf(g_time * 3.0f), 0.75f, 0.08f, 0.05f, g_fovCur);
+
+	/* flat text HUD on the screen plane */
+	draw_layer(&g_proj, STEREO_FOCAL, g_fovCur, 400.0f, 240.0f, g_hudStart, g_hudB.n);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 }
 
@@ -2233,11 +2902,23 @@ static void render_eye(C3D_RenderTarget *target, float iod)
 	render_scene();
 }
 
+static void render_bottom(C3D_RenderTarget *target)
+{
+	C3D_RenderTargetClear(target, C3D_CLEAR_ALL, UI_BG_COLOR, 0);
+	C3D_FrameDrawOn(target);
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+	C3D_Mtx p;
+	Mtx_PerspTilt(&p, C3D_AngleFromDegrees(90.0f), 320.0f / 240.0f, 0.1f, 10.0f, false);
+	M4 proj = m4_from_c3d(&p);
+	draw_layer(&proj, 1.0f, 90.0f, 320.0f, 240.0f, g_uiStart, g_uiB.n);
+	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+}
+
 static void update_fov(void)
 {
 	float target = 75.0f;
 	if (g_set.fovMode == FOV_WIDE) target = 95.0f;
-	else if (g_set.fovMode == FOV_DYNAMIC) target = 75.0f + 25.0f * clampf((v3len(g_vel) - 4.0f) / 10.0f, 0.0f, 1.0f);
+	else if (g_set.fovMode == FOV_DYNAMIC) target = 75.0f + 25.0f * clampf((v3len(g_act[0].vel) - 4.0f) / 10.0f, 0.0f, 1.0f);
 	g_fovCur += (target - g_fovCur) * 0.12f;
 }
 
@@ -2250,7 +2931,6 @@ int main(int argc, char **argv)
 
 	gfxInitDefault();
 	gfxSet3D(true);
-	consoleInit(GFX_BOTTOM, NULL);
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
 #ifdef HAVE_IRRST
 	irrstInit();
@@ -2259,8 +2939,10 @@ int main(int argc, char **argv)
 
 	C3D_RenderTarget *topL = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTarget *topR = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+	C3D_RenderTarget *bot  = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(topL, GFX_TOP, GFX_LEFT,  DISPLAY_TRANSFER_FLAGS);
 	C3D_RenderTargetSetOutput(topR, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+	C3D_RenderTargetSetOutput(bot, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
 
 	/* shader */
 	DVLB_s *vsh_dvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
@@ -2279,6 +2961,7 @@ int main(int argc, char **argv)
 	AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 4);
 
 	build_level();
+	build_nav();
 	bool ok = build_textures() && build_geometry();
 
 	if (ok) {
@@ -2300,10 +2983,10 @@ int main(int argc, char **argv)
 		srand((unsigned)osGetTime());
 		start_round();
 	} else {
+		consoleInit(GFX_BOTTOM, NULL);
 		printf("Init failed (texture/vertex memory).\nPress START to exit.\n");
 	}
 
-	u32 frame = 0;
 	while (aptMainLoop()) {
 		hidScanInput();
 		u32 down = hidKeysDown();
@@ -2331,15 +3014,17 @@ int main(int argc, char **argv)
 		/* settings auto-save (debounced so rapid taps make one write) */
 		if (g_saveDirty && --g_saveDelay <= 0) save_game();
 
+		update_camera();
 		update_fov();
 		float iod = osGet3DSliderState() * STEREO_IOD_MAX;
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        /* locks to the 60 Hz refresh */
+		hud_build();                               /* dynamic text, written after the GPU finished the last frame */
+		ui_build();
 		render_eye(topL, -iod);
 		if (iod > 0.0f) render_eye(topR, iod);
+		render_bottom(bot);
 		C3D_FrameEnd(0);
-
-		if ((frame++ & 1u) == 0u) ui_render();
 	}
 
 	if (g_saveDirty) save_game();
