@@ -2176,6 +2176,10 @@ static void vb_init(VBuf *b, int start, int cap) { b->v = g_vbo + start; b->n = 
 static void vb_quad(VBuf *b, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, Col c)
 {
 	if (b->n + 6 > b->cap) return;
+	/* PICA200 textures are stored upside-down: V = 0 is the BOTTOM row of the
+	 * atlas.  The font/solid-cell UVs above are written top-down, so flip V here. */
+	v0 = 1.0f - v0;
+	v1 = 1.0f - v1;
 	Vertex q[4] = {
 		{ x0, y0, 0, u0, v0, c.r, c.g, c.b, c.a }, { x1, y0, 0, u1, v0, c.r, c.g, c.b, c.a },
 		{ x1, y1, 0, u1, v1, c.r, c.g, c.b, c.a }, { x0, y1, 0, u0, v1, c.r, c.g, c.b, c.a }
