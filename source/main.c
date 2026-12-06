@@ -13,6 +13,9 @@
  *    Runner:  survive until the timer runs out.
  *    Bots use the same arms / grabbing / ripping as you (a virtual controller), but
  *             their body simply walks: runners always flee, the monster always chases.
+ *    Everybody wears the same gorilla model: barrel chest + belly, head with brow, ears and a
+ *             painted face, thick jointed arms, round fists.  The monster is bigger with an angry face.
+ *             Detail drops with distance (and when the game struggles) so a crowd stays cheap.
  *
  *  CONTROLS
  *    Gyro ................ look.   SELECT = recenter,  hold SELECT 1.5 s = calibrate gyro
@@ -84,17 +87,17 @@ extern const u32 vshader_shbin_size;
 #define SHOULDER_Y        (-0.12f)  /* shoulder height relative to body      */
 #define ARM_REACH          0.85f    /* base radius of the reach sphere       */
 #define HAND_R             0.11f    /* hand collision radius                 */
-#define HAND_MAX_SPEED     9.0f     /* m/s an arm can physically move        */
+#define HAND_MAX_SPEED     8.0f     /* m/s an arm can physically move        */
 #define ARM_SMOOTH_T       0.07f    /* arm smoothing time (s): higher = floatier */
 #define ARM_GATE           0.012f   /* stick changes smaller than this are ignored */
 #define Y_RATE             8.0f     /* shoulder-trigger rate (axis units/s)  */
 #define READY_Y            0.15f    /* AUTO-RESET: "ready" hand height       */
 #define MAX_BODY_SPEED     14.0f    /* hard speed cap                        */
-#define PUSH_MAX_SPEED     6.0f     /* most speed ONE arm push can give you (m/s, soft cap).
+#define PUSH_MAX_SPEED     4.8f     /* most speed ONE arm push can give you (m/s, soft cap).
                                        lower = calmer movement, higher = more launchy.   */
 #define PUSH_TOLERANCE     0.15f    /* hand counts as pushing if v.n <= this */
 #define LAUNCH_SMOOTH      0.5f     /* take-off velocity smoothing (0..1)    */
-#define BODY_FLOOR_FRICTION 1.6f    /* 1/s, body resting on a surface        */
+#define BODY_FLOOR_FRICTION 2.0f    /* 1/s, body resting on a surface        */
 #define PLANTED_FRICTION   1.5f     /* 1/s, hand dragging a surface (free)   */
 #define SUPPORT_NY         0.5f     /* surfaces this flat can hold you up    */
 #define WALL_DRAG          0.35f    /* per-frame drag from one wall contact  */
@@ -363,7 +366,9 @@ static void load_game(void)
 enum {
 	T_CARPET, T_WALL, T_WALL2, T_CONC, T_CEIL, T_WHITE, T_SHADOW, T_FONT,
 	T_FUR0,                      /* 6 fur skins   */
-	NUM_TEX = T_FUR0 + 6
+	T_FACE = T_FUR0 + 6,         /* painted face (transparent around it)   */
+	T_FACE_M,                    /* the monster's face                     */
+	NUM_TEX
 };
 
 static C3D_Tex g_tex[NUM_TEX];
@@ -478,6 +483,82 @@ static void gen_fur(int skin)        /* 32x32: fur strands in the chosen colour 
 			if (y < 3) d -= 28;
 			g_lin[y * 32 + x] = rgba(c[0] + d, c[1] + d, c[2] + d);
 		}
+}
+
+/* ---- face texture (64x64).  Painted with soft-edged ellipses on a see-through background.
+ *      (x, y) are 0..1 across the texture, y counted from the top.  The face patch (see
+ *      build_geometry) wraps this around the front of the head, so eyes / nose / mouth cost
+ *      one draw call instead of a pile of little spheres. ---- */
+static void tx_px(int x, int y, float r, float g, float b, float a)      /* blend one colour over a texel */
+{
+	if (x < 0 || y < 0 || x >= 64 || y >= 64 || a <= 0.0f) return;
+	u32 t = g_lin[y * 64 + x];
+	float r0 = (float)((t >> 24) & 255u), g0 = (float)((t >> 16) & 255u), b0 = (float)((t >> 8) & 255u);
+	float a0 = (float)(t & 255u) / 255.0f;
+	float w0 = a0 * (1.0f - a), oa = a + w0;
+	g_lin[y * 64 + x] = rgba_a((int)((r * a + r0 * w0) / oa + 0.5f), (int)((g * a + g0 * w0) / oa + 0.5f),
+	                           (int)((b * a + b0 * w0) / oa + 0.5f), (int)(oa * 255.0f + 0.5f));
+}
+
+static void tx_ell(float cx, float cy, float rx, float ry, int r, int g, int b, float soft)
+{
+	int x0 = (int)((cx - rx) * 64.0f) - 1, x1 = (int)((cx + rx) * 64.0f) + 1;
+	int y0 = (int)((cy - ry) * 64.0f) - 1, y1 = (int)((cy + ry) * 64.0f) + 1;
+	for (int y = y0; y <= y1; y++)
+		for (int x = x0; x <= x1; x++) {
+			float nx = (((float)x + 0.5f) / 64.0f - cx) / rx, ny = (((float)y + 0.5f) / 64.0f - cy) / ry;
+			float d = sqrtf(nx * nx + ny * ny);
+			if (d >= 1.0f) continue;
+			tx_px(x, y, (float)r, (float)g, (float)b, clampf((1.0f - d) / soft, 0.0f, 1.0f));
+		}
+}
+
+static void tx_line(float x0, float y0, float x1, float y1, float rad, int r, int g, int b)
+{
+	for (int i = 0; i <= 24; i++) {
+		float t = (float)i / 24.0f;
+		tx_ell(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, rad, rad, r, g, b, 0.45f);
+	}
+}
+
+static void gen_face(bool mon)
+{
+	for (int i = 0; i < 64 * 64; i++) g_lin[i] = rgba_a(70, 54, 44, 0);     /* see-through, but skin coloured so soft edges never go dark */
+	tx_ell(0.50f, 0.40f, 0.47f, 0.27f, 52, 40, 34, 0.30f);                  /* dark mask round the eyes */
+	if (mon) tx_ell(0.50f, 0.64f, 0.30f, 0.30f, 96, 62, 52, 0.28f);         /* muzzle */
+	else     tx_ell(0.50f, 0.64f, 0.30f, 0.30f, 178, 140, 106, 0.28f);
+	if (!mon) {                                                              /* heavy brow */
+		tx_line(0.18f, 0.255f, 0.44f, 0.245f, 0.028f, 24, 18, 15);
+		tx_line(0.56f, 0.245f, 0.82f, 0.255f, 0.028f, 24, 18, 15);
+	} else {                                                                 /* angry brow */
+		tx_line(0.16f, 0.21f, 0.44f, 0.31f, 0.034f, 20, 8, 6);
+		tx_line(0.56f, 0.31f, 0.84f, 0.21f, 0.034f, 20, 8, 6);
+	}
+	for (int s = 0; s < 2; s++) {                                            /* eyes */
+		float ex = s ? 0.684f : 0.316f, ey = 0.35f, dir = s ? -1.0f : 1.0f;
+		if (!mon) {
+			tx_ell(ex, ey, 0.092f, 0.082f, 246, 242, 228, 0.14f);            /* white */
+			tx_ell(ex + dir * 0.012f, ey + 0.004f, 0.046f, 0.056f, 20, 14, 12, 0.16f);   /* pupil, looking a little inward */
+			tx_ell(ex + dir * 0.012f - 0.012f, ey - 0.020f, 0.014f, 0.014f, 255, 255, 255, 0.40f);   /* glint */
+		} else {
+			tx_ell(ex, ey, 0.092f, 0.070f, 255, 232, 40, 0.14f);             /* glowing yellow */
+			tx_ell(ex, ey + 0.002f, 0.014f, 0.062f, 20, 6, 4, 0.20f);        /* slit pupil */
+		}
+	}
+	tx_ell(0.455f, 0.545f, 0.024f, 0.016f, 22, 16, 14, 0.30f);               /* nostrils */
+	tx_ell(0.545f, 0.545f, 0.024f, 0.016f, 22, 16, 14, 0.30f);
+	if (!mon) {                                                              /* small smile */
+		tx_line(0.34f, 0.715f, 0.43f, 0.745f, 0.014f, 40, 24, 20);
+		tx_line(0.43f, 0.745f, 0.57f, 0.745f, 0.014f, 40, 24, 20);
+		tx_line(0.57f, 0.745f, 0.66f, 0.715f, 0.014f, 40, 24, 20);
+	} else {                                                                 /* open mouth with fangs */
+		tx_ell(0.50f, 0.745f, 0.20f, 0.085f, 70, 8, 12, 0.18f);
+		static const float tx[5] = { 0.36f, 0.43f, 0.50f, 0.57f, 0.64f };
+		for (int i = 0; i < 5; i++) {
+			tx_ell(tx[i], 0.708f, 0.018f, 0.034f, 245, 240, 225, 0.25f);
+			if (i != 2) tx_ell(tx[i], 0.783f, 0.016f, 0.030f, 245, 240, 225, 0.25f);
+		}
+	}
 }
 
 /* ---- 5x7 pixel font.  Cell 0 = solid block, cell 1 = blank, then k_fontChars. ---- */
@@ -610,6 +691,8 @@ static bool build_textures(void)
 	gen_shadow();     ok &= upload_texture(T_SHADOW, 32, 32, true);
 	gen_font();       ok &= upload_texture(T_FONT, 64, 64, false);
 	for (int i = 0; i < 6; i++) { gen_fur(i); ok &= upload_texture(T_FUR0 + i, 32, 32, false); }
+	gen_face(false);  ok &= upload_texture(T_FACE, 64, 64, true);
+	gen_face(true);   ok &= upload_texture(T_FACE_M, 64, 64, true);
 	return ok;
 }
 
@@ -1098,6 +1181,7 @@ static int    g_nVerts;
 static Vertex *g_vbo;
 static int    g_texStart[NUM_TEX], g_texCount[NUM_TEX];
 static int    g_cubeStart, g_quadStart, g_ringStart;
+static int    g_faceStart, g_faceCount;               /* the face patch drawn on the front of every head */
 static int    g_sphereStart[3], g_sphereCount[3];     /* 3 levels of detail: smooth, medium, rough */
 static int    g_hudStart, g_uiStart;
 
@@ -1191,6 +1275,23 @@ static void emit_sphere(int SEG, int RINGS)
 	}
 }
 
+/* One corner of the face patch.  tj = 0..1 across (as the viewer sees it), ti = 0..1 from the top.
+ * The patch hugs the front (+Z) of the unit sphere, and a smooth hill in the lower middle makes the muzzle stick out. */
+#define FACE_AZ   0.87f      /* half width of the patch (radians)            */
+#define FACE_EL0  (-0.95f)   /* bottom edge (radians, below the equator)     */
+#define FACE_EL1  0.66f      /* top edge                                     */
+static Vertex face_vertex(float tj, float ti)
+{
+	float az = FACE_AZ * (1.0f - 2.0f * tj);                 /* +az = the actor's right */
+	float el = FACE_EL1 - ti * (FACE_EL1 - FACE_EL0);
+	V3 d = v3(sinf(az) * cosf(el), sinf(el), cosf(az) * cosf(el));
+	float hx = az / 0.42f, hy = (el + 0.30f) / 0.30f;
+	float s = 1.025f + 0.26f * expf(-(hx * hx + hy * hy));   /* head surface + muzzle bump */
+	float sh = shade_for_normal(d);
+	Vertex v = { 0.5f * s * d.x, 0.5f * s * d.y, 0.5f * s * d.z, tj, 1.0f - ti, sh, sh, sh, 1.0f };
+	return v;
+}
+
 static bool build_geometry(void)
 {
 	g_nVerts = 0;
@@ -1222,6 +1323,16 @@ static bool build_geometry(void)
 		                mkv(0.5f, 0, 0.5f, 1, 1, 1),   mkv(-0.5f, 0, 0.5f, 0, 1, 1) };
 		push_quad(q);
 	}
+
+	/* face patch: 8 x 6 little quads curved over the front of the head */
+	g_faceStart = g_nVerts;
+	for (int i = 0; i < 6; i++)
+		for (int j = 0; j < 8; j++) {
+			float j0 = (float)j / 8.0f, j1 = (float)(j + 1) / 8.0f, i0 = (float)i / 6.0f, i1 = (float)(i + 1) / 6.0f;
+			Vertex q[4] = { face_vertex(j0, i0), face_vertex(j1, i0), face_vertex(j1, i1), face_vertex(j0, i1) };
+			push_quad(q);
+		}
+	g_faceCount = g_nVerts - g_faceStart;
 
 	/* screen-edge ring for the vignette: alpha 1 at the outer edge, 0 inside */
 	g_ringStart = g_nVerts;
@@ -3142,36 +3253,108 @@ static const float k_state[4][4] = {
 	{ 1.00f, 0.10f, 0.05f, 0.45f }      /* red    : monster / holding someone  */
 };
 
-/* The same player model for everybody: body, head, jointed arms, round hands.
- * You see your own body from the inside (no head) so the camera stays clear.
- * Spheres get rougher with distance (and when the game is struggling) to save GPU time. */
+/* ---- player model helpers ---- */
+
+/* local body frame (x right, y up, z forward) -> world.  r and f are the body's horizontal right / forward axes. */
+static inline V3 body_pt(V3 P, V3 r, V3 f, float x, float y, float z)
+{
+	return v3(P.x + r.x * x + f.x * z, P.y + y, P.z + r.z * x + f.z * z);
+}
+
+/* a point in the head's own frame (the head tilts up / down with the player's look) */
+static inline V3 head_pt(V3 hc, V3 r, V3 uh, V3 fh, float k, float x, float y, float z)
+{
+	return v3add(hc, v3add(v3mul(r, x * k), v3add(v3mul(uh, y * k), v3mul(fh, z * k))));
+}
+
+/* an ellipsoid with its own axes (ax / ay / az are unit vectors, hx / hy / hz the half sizes) */
+static void draw_ell(const M4 *vp, V3 c, V3 ax, V3 ay, V3 az, float hx, float hy, float hz, int lod, int tex, const float tint[4])
+{
+	lod = clampi(lod, 0, 2);
+	M4 m = m4_basis(v3mul(ax, 2.0f * hx), v3mul(ay, 2.0f * hy), v3mul(az, 2.0f * hz), c);
+	M4 mvp = m4_mul(vp, &m);
+	draw_range(&mvp, tex, g_sphereStart[lod], g_sphereCount[lod], tint);
+}
+
+/* an organic arm segment: a long ellipsoid between two points (thick = its width; the ends overlap the joints) */
+static void draw_limb_e(const M4 *vp, V3 a, V3 b, float thick, int lod, int tex, const float tint[4])
+{
+	V3 d = v3sub(b, a);
+	float len = v3len(d);
+	if (len < 0.02f) return;
+	V3 y = v3mul(d, 1.0f / len);
+	V3 x = v3cross(v3(0, 1, 0), y);
+	if (v3len(x) < 0.05f) x = v3cross(v3(1, 0, 0), y);
+	x = v3norm(x);
+	V3 z = v3cross(y, x);
+	lod = clampi(lod, 0, 2);
+	M4 m = m4_basis(v3mul(x, thick), v3mul(y, len * 1.18f), v3mul(z, thick), v3mul(v3add(a, b), 0.5f));
+	M4 mvp = m4_mul(vp, &m);
+	draw_range(&mvp, tex, g_sphereStart[lod], g_sphereCount[lod], tint);
+}
+
+/* The player model (same for you, the bots and the monster): a squat gorilla with a barrel chest and
+ * belly, a head with brow ridge, ears and a painted face with a muzzle, thick jointed arms and round
+ * fists.  (Like the real Gorilla Tag monkey it has no legs.)  You see your own body from the inside
+ * (no head, no shoulder caps) so the camera stays clear.
+ *
+ * Detail drops with distance (and when the game is struggling), so a crowd stays cheap:
+ *   tier 0 close  : everything
+ *   tier 1 middle : one-piece torso, head + face + ears, box arms
+ *   tier 2 far    : torso, head, arms, fists */
 static void draw_actor(const M4 *vp, int e)
 {
 	const Actor *a = &g_act[e];
 	if (!a->alive) return;
 	const bool self = (e == 0);
 	const int fur = T_FUR0 + a->skin;
-	const float k = a->monster ? 1.25f : 1.0f;
-	V3 f = yaw_rot(v3(0, 0, 1), a->yaw), r = yaw_rot(v3(1, 0, 0), a->yaw);
-	V3 torso = v3add(a->pos, v3(0, -0.24f, 0));
-	draw_sphere(vp, torso, 0.26f * (self ? 1.0f : k), lod_at(a->pos, self ? 1 : 0), fur, k_white);
+	const float k = a->monster ? 1.25f : 1.0f;          /* the monster is bigger                */
+	const float kb = self ? 1.0f : k;                   /* ... except for your own body          */
+	const int tier = self ? 0 : lod_at(a->pos, 0);
+	const V3 up = v3(0, 1, 0), P = a->pos;
+	const V3 f = yaw_rot(v3(0, 0, 1), a->yaw), r = yaw_rot(v3(1, 0, 0), a->yaw);
+	static const float browTint[4] = { 0.50f, 0.45f, 0.42f, 1.0f };       /* the brow is the fur, just darker */
+
+	/* torso: chest + belly close up, a single egg shape further away */
+	if (tier == 0) {
+		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.15f, 0.00f), r, up, f, 0.29f * kb, 0.19f * kb, 0.19f * kb, 1, fur, k_white);
+		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.28f, 0.03f), r, up, f, 0.23f * kb, 0.10f * kb, 0.20f * kb, 1, fur, k_white);
+	} else {
+		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.19f, 0.01f), r, up, f, 0.28f * kb, 0.23f * kb, 0.20f * kb, 2, fur, k_white);
+	}
+
+	/* head, brow ridge, ears and the painted face */
 	if (!self) {
-		V3 head = v3add(a->pos, v3add(v3mul(f, 0.08f * k), v3(0, 0.20f * k, 0)));
-		draw_sphere(vp, head, 0.16f * k, lod_at(head, 0), fur, k_white);
-		if (a->monster && g_quality < 2) {                  /* glowing eyes */
-			static const float yel[4] = { 1.0f, 0.95f, 0.1f, 1.0f };
+		const float pp = clampf(a->pitch, -0.6f, 0.6f), cp = cosf(pp), sp = sinf(pp);
+		const V3 fh = v3add(v3mul(f, cp), v3(0, sp, 0));        /* the head looks up / down with the player */
+		const V3 uh = v3add(v3(0, cp, 0), v3mul(f, -sp));
+		const V3 hc = body_pt(P, r, f, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f);
+		draw_ell(vp, hc, r, uh, fh, 0.145f * k, 0.155f * k, 0.150f * k, tier, fur, k_white);
+		if (tier == 0)
+			draw_ell(vp, head_pt(hc, r, uh, fh, k, 0.0f, 0.042f, 0.140f), r, uh, fh, 0.098f * k, 0.022f * k, 0.042f * k, 2, fur, browTint);
+		if (tier <= 1) {
 			for (int s = -1; s <= 1; s += 2)
-				draw_sphere(vp, v3add(head, v3add(v3mul(f, 0.13f * k), v3add(v3mul(r, 0.065f * (float)s * k), v3(0, 0.03f, 0)))), 0.04f * k, 2, T_WHITE, yel);
+				draw_ell(vp, head_pt(hc, r, uh, fh, k, 0.152f * (float)s, 0.010f, -0.010f), r, uh, fh, 0.022f * k, 0.046f * k, 0.046f * k, 2, fur, k_white);
+			M4 m = m4_basis(v3mul(r, 0.29f * k), v3mul(uh, 0.31f * k), v3mul(fh, 0.30f * k), hc);
+			M4 mvp = m4_mul(vp, &m);
+			draw_range(&mvp, a->monster ? T_FACE_M : T_FACE, g_faceStart, g_faceCount, k_white);
 		}
 	}
-	const float hk = a->monster ? 1.25f : 1.0f;
+
+	/* arms and fists */
 	for (int h = 0; h < 2; h++) {
 		V3 S = shoulder_pos(a, h), E = a->hand[h].elbow, H = a->hand[h].H;
 		float fist = a->hand[h].grabbed ? 0.85f : 1.0f;
-		draw_limb(vp, S, E, 0.075f * hk, fur, k_white);
-		draw_limb(vp, E, H, 0.065f * hk, fur, k_white);
-		draw_sphere(vp, E, ELBOW_R * hk, lod_at(E, 1), fur, k_white);
-		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk, lod_at(H, 0), fur, k_white);
+		if (tier == 0) {
+			if (!self) draw_sphere(vp, S, 0.088f * k, 2, fur, k_white);                   /* shoulder */
+			draw_limb_e(vp, S, E, 0.115f * k, lod_at(E, 1), fur, k_white);               /* upper arm */
+			draw_limb_e(vp, E, H, 0.100f * k, lod_at(E, 1), fur, k_white);               /* forearm   */
+			draw_sphere(vp, E, ELBOW_R * 1.15f * k, 2, fur, k_white);                     /* elbow     */
+		} else {
+			draw_limb(vp, S, E, 0.085f * k, fur, k_white);
+			draw_limb(vp, E, H, 0.075f * k, fur, k_white);
+		}
+		draw_sphere(vp, H, HAND_R * 1.15f * fist * k, lod_at(H, self ? 0 : 1), fur, k_white);
 	}
 }
 
@@ -3181,17 +3364,20 @@ static void draw_actor_overlay(const M4 *vp, int e)
 	if (!a->alive) return;
 	const bool self = (e == 0);
 	const float k = a->monster ? 1.25f : 1.0f;
-	V3 f = yaw_rot(v3(0, 0, 1), a->yaw);
-	if (a->monster || a->holder >= 0) {
+	const float kb = self ? 1.0f : k;
+	const int tier = self ? 0 : lod_at(a->pos, 0);
+	const V3 up = v3(0, 1, 0), P = a->pos;
+	const V3 f = yaw_rot(v3(0, 0, 1), a->yaw), r = yaw_rot(v3(1, 0, 0), a->yaw);
+	if (a->monster || a->holder >= 0) {                     /* red shell round the body (and the head) */
 		float al = a->monster ? 0.38f : 0.25f + 0.5f * a->tear;
 		float tint[4] = { a->monster ? 1.0f : 0.85f, a->monster ? 0.10f : 0.0f, 0.05f, al };
-		draw_sphere(vp, v3add(a->pos, v3(0, -0.24f, 0)), 0.26f * (self ? 1.0f : k) * 1.07f, lod_at(a->pos, 1), T_WHITE, tint);
+		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.17f, 0.03f), r, up, f, 0.28f * kb * 1.07f, 0.25f * kb * 1.07f, 0.24f * kb * 1.07f, lod_at(P, 1), T_WHITE, tint);
 		if (!self) {
-			V3 head = v3add(a->pos, v3add(v3mul(f, 0.08f * k), v3(0, 0.20f * k, 0)));
-			draw_sphere(vp, head, 0.16f * k * 1.07f, lod_at(head, 1), T_WHITE, tint);
+			V3 hc = body_pt(P, r, f, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f);
+			draw_ell(vp, hc, r, up, f, 0.145f * k * 1.09f, 0.155f * k * 1.09f, 0.150f * k * 1.09f, lod_at(hc, 1), T_WHITE, tint);
 		}
 	}
-	const float hk = a->monster ? 1.25f : 1.0f;
+	const float hk = k;
 	for (int h = 0; h < 2; h++) {
 		int st = hand_vstate(a, e, h);
 		if (st == 0) continue;
@@ -3199,10 +3385,10 @@ static void draw_actor_overlay(const M4 *vp, int e)
 		float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
 		V3 S = shoulder_pos(a, h), E = a->hand[h].elbow, H = a->hand[h].H;
 		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk * 1.07f, lod_at(H, 1), T_WHITE, k_state[st]);
-		if (self || g_quality == 0) {                       /* arm shells: you, or when the game runs fine */
-			draw_limb(vp, S, E, 0.085f * hk, T_WHITE, tint);
-			draw_limb(vp, E, H, 0.075f * hk, T_WHITE, tint);
-			draw_sphere(vp, E, ELBOW_R * hk * 1.12f, 2, T_WHITE, tint);
+		if (tier == 0) {                                    /* arm shells: you, or anybody close by */
+			draw_limb_e(vp, S, E, 0.115f * hk * 1.16f, lod_at(E, 1), T_WHITE, tint);
+			draw_limb_e(vp, E, H, 0.100f * hk * 1.16f, lod_at(E, 1), T_WHITE, tint);
+			draw_sphere(vp, E, ELBOW_R * hk * 1.15f * 1.12f, 2, T_WHITE, tint);
 		}
 	}
 }
