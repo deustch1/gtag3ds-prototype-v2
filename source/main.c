@@ -9,6 +9,7 @@
  *    You + 5 bots.  Every round one random player is the MONSTER.
  *    Monster: grab a runner and HOLD them (that is safe).  To RIP them apart
  *             you must hold with BOTH hands and pull your arms apart.
+ *             Or swing your arms and LET GO to THROW them like a ball.
  *    Runner:  survive until the timer runs out.
  *    Bots use the same arms / grabbing / ripping as you (a virtual controller), but
  *             their body simply walks: runners always flee, the monster always chases.
@@ -83,17 +84,17 @@ extern const u32 vshader_shbin_size;
 #define SHOULDER_Y        (-0.12f)  /* shoulder height relative to body      */
 #define ARM_REACH          0.85f    /* base radius of the reach sphere       */
 #define HAND_R             0.11f    /* hand collision radius                 */
-#define HAND_MAX_SPEED     8.0f     /* m/s an arm can physically move        */
+#define HAND_MAX_SPEED     9.0f     /* m/s an arm can physically move        */
 #define ARM_SMOOTH_T       0.07f    /* arm smoothing time (s): higher = floatier */
 #define ARM_GATE           0.012f   /* stick changes smaller than this are ignored */
 #define Y_RATE             8.0f     /* shoulder-trigger rate (axis units/s)  */
 #define READY_Y            0.15f    /* AUTO-RESET: "ready" hand height       */
 #define MAX_BODY_SPEED     14.0f    /* hard speed cap                        */
-#define PUSH_MAX_SPEED     4.8f     /* most speed ONE arm push can give you (m/s, soft cap).
+#define PUSH_MAX_SPEED     6.0f     /* most speed ONE arm push can give you (m/s, soft cap).
                                        lower = calmer movement, higher = more launchy.   */
 #define PUSH_TOLERANCE     0.15f    /* hand counts as pushing if v.n <= this */
 #define LAUNCH_SMOOTH      0.5f     /* take-off velocity smoothing (0..1)    */
-#define BODY_FLOOR_FRICTION 2.0f    /* 1/s, body resting on a surface        */
+#define BODY_FLOOR_FRICTION 1.6f    /* 1/s, body resting on a surface        */
 #define PLANTED_FRICTION   1.5f     /* 1/s, hand dragging a surface (free)   */
 #define SUPPORT_NY         0.5f     /* surfaces this flat can hold you up    */
 #define WALL_DRAG          0.35f    /* per-frame drag from one wall contact  */
@@ -718,6 +719,57 @@ static void add_solid(int tex, int tTop, int tBot, float cx, float cy, float cz,
 	s->br = sqrtf(hx * hx + hy * hy + hz * hz);
 }
 
+/* ---------------------------------------------------------------------------
+ *  Collision broad-phase.  For every 3 m cell of the map this keeps the list of solids that
+ *  can touch a ball (up to GRID_PAD in size) whose centre is in that cell.  A collision test
+ *  then looks at a handful of solids instead of all of them.  The answers are exactly the
+ *  same as testing everything - the lists only leave out solids that are too far to matter.
+ * ------------------------------------------------------------------------- */
+#define GRID_PAD   0.8f
+#define GRID_POOL  12000
+static short g_gridPool[GRID_POOL];
+static short g_gridStart[MAP_H][MAP_W], g_gridCnt[MAP_H][MAP_W];
+static short g_allSolids[MAX_SOLIDS];
+static bool  g_gridOK = false;
+
+static void build_grid(void)
+{
+	int total = 0;
+	g_gridOK = true;
+	for (int i = 0; i < MAX_SOLIDS; i++) g_allSolids[i] = (short)i;
+	for (int cz = 0; cz < MAP_H; cz++)
+		for (int cx = 0; cx < MAP_W; cx++) {
+			/* the outermost cells reach out to infinity, so a ball outside the map is still covered */
+			float x0 = (cx == 0) ? -1e9f : ((float)cx - (float)MAP_W * 0.5f) * CELL;
+			float x1 = (cx == MAP_W - 1) ? 1e9f : ((float)cx + 1.0f - (float)MAP_W * 0.5f) * CELL;
+			float z0 = (cz == 0) ? -1e9f : ((float)cz - (float)MAP_H * 0.5f) * CELL;
+			float z1 = (cz == MAP_H - 1) ? 1e9f : ((float)cz + 1.0f - (float)MAP_H * 0.5f) * CELL;
+			g_gridStart[cz][cx] = (short)total;
+			int n = 0;
+			for (int i = 0; i < g_nSolids; i++) {
+				const Solid *so = &g_solids[i];
+				float ex = so->h.x;                                              /* footprint of the (tilted) box */
+				float ez = fabsf(so->sn) * so->h.y + fabsf(so->cs) * so->h.z;
+				if (so->c.x + ex + GRID_PAD < x0 || so->c.x - ex - GRID_PAD > x1) continue;
+				if (so->c.z + ez + GRID_PAD < z0 || so->c.z - ez - GRID_PAD > z1) continue;
+				if (total >= GRID_POOL) { g_gridOK = false; return; }           /* never happens; falls back to testing everything */
+				g_gridPool[total++] = (short)i;
+				n++;
+			}
+			g_gridCnt[cz][cx] = (short)n;
+		}
+}
+
+/* the solids worth testing for a ball centred at p */
+static inline int grid_list(V3 p, const short **out)
+{
+	if (!g_gridOK) { *out = g_allSolids; return g_nSolids; }
+	int cx = clampi((int)floorf(p.x / CELL + (float)MAP_W * 0.5f), 0, MAP_W - 1);
+	int cz = clampi((int)floorf(p.z / CELL + (float)MAP_H * 0.5f), 0, MAP_H - 1);
+	*out = &g_gridPool[g_gridStart[cz][cx]];
+	return g_gridCnt[cz][cx];
+}
+
 /* greedy rectangle merge of a cell mask -> few big boxes */
 static void merge_rects(bool m[MAP_H][MAP_W], int L, int kind)
 {
@@ -807,6 +859,7 @@ static void build_level(void)
 		V3 c = v3sub(mid, v3mul(n, hy));
 		add_solid(T_CONC, -1, -1, c.x, c.y, c.z, CELL * 0.5f, hy, hz, ang, 2.0f);
 	}
+	build_grid();
 }
 
 /* local -> world rotation about X (and its inverse), used by solids */
@@ -850,9 +903,10 @@ static bool resolve_sphere(V3 *p, float r, V3 *nOut)
 	V3 bestN = v3(0, 1, 0);
 	for (int it = 0; it < 4; it++) {
 		bool any = false;
-		for (int i = 0; i < g_nSolids; i++) {
+		const short *lst; int ln = grid_list(*p, &lst);
+		for (int li = 0; li < ln; li++) {
 			V3 n; float pen;
-			if (sphere_vs_solid(&g_solids[i], *p, r, &n, &pen)) {
+			if (sphere_vs_solid(&g_solids[lst[li]], *p, r, &n, &pen)) {
 				*p = v3add(*p, v3mul(n, pen));
 				any = hit = true;
 				if (pen > bestPen) { bestPen = pen; bestN = n; }
@@ -872,8 +926,9 @@ static bool los(V3 a, V3 b)
 	for (int i = 1; i < n; i++) {
 		V3 p = v3add(a, v3mul(d, (float)i / (float)n)), nn;
 		float pen;
-		for (int k = 0; k < g_nSolids; k++)
-			if (sphere_vs_solid(&g_solids[k], p, 0.04f, &nn, &pen)) return false;
+		const short *lst; int ln = grid_list(p, &lst);
+		for (int k = 0; k < ln; k++)
+			if (sphere_vs_solid(&g_solids[lst[k]], p, 0.04f, &nn, &pen)) return false;
 	}
 	return true;
 }
@@ -884,8 +939,9 @@ static bool ground_below(V3 p, float *outY, V3 *outN)
 	bool found = false;
 	float bestY = -1e9f;
 	V3 bestN = v3(0, 1, 0);
-	for (int i = 0; i < g_nSolids; i++) {
-		const Solid *s = &g_solids[i];
+	const short *lst; int ln = grid_list(p, &lst);
+	for (int li = 0; li < ln; li++) {
+		const Solid *s = &g_solids[lst[li]];
 		if (s->cs < 0.3f) continue;
 		V3 q0 = rotx_inv(v3sub(p, s->c), s->cs, s->sn);
 		float t = (q0.y - s->h.y) / s->cs;            /* distance down to the top plane */
@@ -1041,7 +1097,8 @@ static Vertex g_cpuVerts[MAX_STATIC_VERTS];
 static int    g_nVerts;
 static Vertex *g_vbo;
 static int    g_texStart[NUM_TEX], g_texCount[NUM_TEX];
-static int    g_cubeStart, g_quadStart, g_ringStart, g_sphereStart, g_sphereCount;
+static int    g_cubeStart, g_quadStart, g_ringStart;
+static int    g_sphereStart[3], g_sphereCount[3];     /* 3 levels of detail: smooth, medium, rough */
 static int    g_hudStart, g_uiStart;
 
 static float shade_for_normal(V3 n)
@@ -1112,9 +1169,8 @@ static Vertex mkv(float x, float y, float z, float u, float v, float a)
 }
 
 /* Unit sphere (diameter 1, centred): round hands, joints, bodies */
-static void emit_sphere(void)
+static void emit_sphere(int SEG, int RINGS)
 {
-	const int SEG = 12, RINGS = 8;
 	for (int i = 0; i < RINGS; i++) {
 		float t0 = PI_F * (float)i / (float)RINGS, t1 = PI_F * (float)(i + 1) / (float)RINGS;
 		for (int j = 0; j < SEG; j++) {
@@ -1150,9 +1206,14 @@ static bool build_geometry(void)
 	g_cubeStart = g_nVerts;
 	emit_box(v3(0, 0, 0), v3(0.5f, 0.5f, 0.5f), 1.0f, 0.0f, 1.0f, false, NULL, 0);
 
-	g_sphereStart = g_nVerts;
-	emit_sphere();
-	g_sphereCount = g_nVerts - g_sphereStart;
+	{
+		static const int segs[3] = { 12, 8, 6 }, rings[3] = { 8, 6, 4 };   /* 576 / 288 / 144 vertices */
+		for (int l = 0; l < 3; l++) {
+			g_sphereStart[l] = g_nVerts;
+			emit_sphere(segs[l], rings[l]);
+			g_sphereCount[l] = g_nVerts - g_sphereStart[l];
+		}
+	}
 
 	/* unit quad lying in the XZ plane (drop shadows) */
 	g_quadStart = g_nVerts;
@@ -1236,6 +1297,9 @@ typedef struct {
 	int   skin;
 	int   holder;                 /* monster actor holding me, or -1             */
 	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
+	V3    throwVel;               /* smoothed velocity while being held = what a throw launches with */
+	float heldFor;                /* seconds I have been held                    */
+	float fly;                    /* >0: I was thrown and fly like a ball (seconds left) */
 	/* bot brain */
 	float stun, think, phase, holdT, stuckT, goalAge, nudge, cool;
 	int   stuckN, sightT, lastGoal;
@@ -1255,6 +1319,9 @@ static float g_slap = 0.0f;                /* 1 -> 0, hard-slap vignette    */
 static float g_hurt = 0.0f;                /* 1 -> 0, being torn apart      */
 static float g_shake = 0.0f;               /* camera shake                  */
 static float g_fovCur = 75.0f;
+static int   g_quality = 0;                /* 0 = full detail .. 2 = lightest.  Drops by itself when the frame rate is low. */
+static int   g_slowFrames = 0;             /* counts missed 60 Hz frames (drives g_quality)  */
+static float g_fps = 60.0f;                /* smoothed frame rate shown on the HUD           */
 static char  g_msg[40] = "";
 static int   g_msgTimer = 0;
 
@@ -1278,6 +1345,16 @@ static V3 shoulder_pos(const Actor *a, int h)
 #define ROUND_T           75.0f
 #define ROUND_END_T       5.0f
 #define MAX_GIBS          40
+
+/* throwing: let go of somebody you hold while swinging your arms and they fly off */
+#define THROW_BOOST       1.45f     /* thrown speed = how fast they were moving x this */
+#define THROW_MAX_SPEED   13.0f     /* fastest possible throw (m/s)                */
+#define THROW_MIN_SPEED   2.0f      /* slower than this = they are just dropped    */
+#define THROW_SMOOTH      0.5f      /* velocity smoothing per frame (0..1)         */
+#define THROW_SETTLE_T    0.20f     /* ignore the grab "snap" for this long          */
+#define THROW_FLY_T       2.5f      /* longest flight before they get control back */
+#define THROW_BOUNCE      0.45f     /* how bouncy walls / floors are in flight     */
+#define THROW_DAZE_T      0.6f      /* bot runners are dazed this long after landing */
 
 typedef struct { V3 p, v; float r, life, ang, spin; int skin, shape; bool on; } Gib;
 
@@ -1332,15 +1409,17 @@ static void gibs_update(void)
 		g->v.y -= GRAVITY * DT;
 		g->p = v3add(g->p, v3mul(g->v, DT));
 		g->ang += g->spin * DT;
-		for (int it = 0; it < 2; it++)
-			for (int k = 0; k < g_nSolids; k++) {
+		for (int it = 0; it < 2; it++) {
+			const short *lst; int ln = grid_list(g->p, &lst);
+			for (int k = 0; k < ln; k++) {
 				V3 n; float pen;
-				if (!sphere_vs_solid(&g_solids[k], g->p, g->r, &n, &pen)) continue;
+				if (!sphere_vs_solid(&g_solids[lst[k]], g->p, g->r, &n, &pen)) continue;
 				g->p = v3add(g->p, v3mul(n, pen));
 				float vn = v3dot(g->v, n);
 				if (vn < 0.0f) g->v = v3sub(g->v, v3mul(n, 1.35f * vn));
 				if (n.y > 0.6f) { g->v.x *= 0.96f; g->v.z *= 0.96f; g->spin *= 0.95f; }
 			}
+		}
 	}
 }
 
@@ -1356,7 +1435,18 @@ static void release_hand(Actor *m, int h)
 		v->holder = -1;
 		v->tear = 0.0f;
 		v->tearBase = 1e9f;
-		v->stun = 0.5f;
+		V3 tv = v3clamp(v3mul(v->throwVel, THROW_BOOST), THROW_MAX_SPEED);
+		v->throwVel = v3(0, 0, 0);
+		v->heldFor = 0.0f;
+		if (v->alive && v3len(tv) >= THROW_MIN_SPEED) {       /* let go while swinging = THROW */
+			v->vel = tv;
+			v->fly = THROW_FLY_T;
+			v->stun = 0.0f;
+			g_shake = fmaxf(g_shake, 0.35f);
+			if (m == &g_act[0]) set_msg("THROW!", 45);
+		} else {
+			v->stun = 0.5f;
+		}
 	}
 }
 
@@ -1453,23 +1543,34 @@ static bool move_hand(V3 *H, V3 target, V3 *nOut)
 	return contact;
 }
 
+/* a thrown actor has landed (or run out of flight time): bot runners are briefly dazed */
+static void end_flight(Actor *a)
+{
+	a->fly = 0.0f;
+	a->stun = fmaxf(a->stun, THROW_DAZE_T);
+}
+
 static void body_collide(Actor *a, bool friction)
 {
 	bool onSurface = false;
+	const float bounce = (a->fly > 0.0f) ? 1.0f + THROW_BOUNCE : 1.0f;   /* thrown = bouncy ball */
 	for (int it = 0; it < 4; it++) {
 		bool any = false;
-		for (int i = 0; i < g_nSolids; i++) {
+		const short *lst; int ln = grid_list(a->pos, &lst);
+		for (int li = 0; li < ln; li++) {
 			V3 n; float pen;
-			if (sphere_vs_solid(&g_solids[i], a->pos, BODY_R, &n, &pen)) {
+			if (sphere_vs_solid(&g_solids[lst[li]], a->pos, BODY_R, &n, &pen)) {
 				a->pos = v3add(a->pos, v3mul(n, pen));
 				float vn = v3dot(a->vel, n);
-				if (vn < 0.0f) a->vel = v3sub(a->vel, v3mul(n, vn));
+				if (vn < 0.0f) a->vel = v3sub(a->vel, v3mul(n, vn * bounce));
 				if (n.y > 0.6f) onSurface = true;    /* standing / lying on something */
 				any = true;
 			}
 		}
 		if (!any) break;
 	}
+	if (a->fly > 0.0f && onSurface && a->fly < THROW_FLY_T - 0.25f && v3len(a->vel) < 2.0f)
+		end_flight(a);                              /* came to rest on the floor */
 	if (onSurface && friction) {                    /* ground friction: once per frame */
 		float f = clampf(1.0f - BODY_FLOOR_FRICTION * DT, 0.0f, 1.0f);
 		a->vel.x *= f; a->vel.z *= f;
@@ -1483,6 +1584,7 @@ static void place_actor(int e, int node)
 	a->pos = v3(p.x, p.y + 0.9f, p.z);
 	a->vel = v3(0, 0, 0);
 	a->holder = -1; a->tear = 0.0f; a->tearBase = 1e9f; a->injured = false; a->stun = 0.0f;
+	a->fly = 0.0f; a->heldFor = 0.0f; a->throwVel = v3(0, 0, 0);
 	a->stuckT = 0.0f; a->stuckPos = a->pos;
 	float reach = (e == 0) ? ARM_REACH * st_reach() : ARM_REACH;
 	for (int h = 0; h < 2; h++) {
@@ -1519,6 +1621,11 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 
 	a->yaw = wrap_pi(a->yaw + dyaw);
 	a->pitch = clampf(a->pitch + dpitch, -1.50f, 1.50f);
+	if (a->stun > 0.0f) a->stun -= dt;
+	if (a->fly > 0.0f) {                                    /* thrown: flight timer */
+		a->fly -= dt;
+		if (a->fly <= 0.0f) end_flight(a);
+	}
 
 	/* 1) Arms: the stick/touch position is a TARGET inside the reach sphere.  Tiny
 	 *    changes are ignored and the arm glides to the target (smoothed). */
@@ -1585,7 +1692,12 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 				float dd = v3len(v3sub(v->pos, hd->H));
 				if (dd < bd && los(hd->H, v->pos)) { bd = dd; best = i; }
 			}
-			if (best >= 0) { hd->held = best; g_act[best].holder = e; }
+			if (best >= 0) {
+				Actor *vv = &g_act[best];
+				if (vv->holder != e) { vv->fly = 0.0f; vv->heldFor = 0.0f; vv->throwVel = v3(0, 0, 0); }   /* a new catch (a 2nd hand on the same runner keeps its hold) */
+				hd->held = best;
+				vv->holder = e;
+			}
 		}
 		if (!wants || hd->held >= 0) hd->grabbed = false;
 		else if (!hd->grabbed && hd->contact && !in->kin) { hd->grabbed = true; hd->anchor = hd->H; }   /* bots never hang on walls */
@@ -1601,11 +1713,18 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 		bool both = (a->hand[1 - h].held == vi);
 		if (both && h == 1) continue;                       /* handled once, by hand 0 */
 		V3 target = both ? v3mul(v3add(a->hand[0].H, a->hand[1].H), 0.5f) : hd->H;
-		V3 toMe = v3sub(a->pos, target); toMe.y = 0.0f;
-		target = v3add(target, v3mul(v3norm(toMe), 0.30f));       /* hold them in front of the chest */
+		target = v3add(target, yaw_rot(v3(0, 0, -0.30f), a->yaw));   /* hold them 30 cm back toward the chest (fixed to the facing, so a big swing past the body can never flip it) */
+		V3 oldPos = v->pos;
 		v->pos = v3add(v->pos, v3mul(v3sub(target, v->pos), 0.5f));
 		resolve_sphere(&v->pos, BODY_R, NULL);
 		v->vel = v3(0, 0, 0);
+		v->heldFor += dt;
+		if (v->heldFor > THROW_SETTLE_T) {                         /* how fast are they being swung around? */
+			V3 dv = v3mul(v3sub(v->pos, oldPos), 1.0f / dt);
+			v->throwVel = v3add(v->throwVel, v3mul(v3sub(dv, v->throwVel), THROW_SMOOTH));
+		} else {
+			v->throwVel = v3(0, 0, 0);                             /* ignore the snap to the hand */
+		}
 		g_shake = fmaxf(g_shake, 0.08f);
 		if (both) {
 			float sep = v3len(v3sub(a->hand[0].H, a->hand[1].H));
@@ -1646,13 +1765,15 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 		 *    Gravity, walls, floors and ramps still work exactly like they do for you. */
 		V3 v = a->vel;
 		v.y -= GRAVITY * dt;
-		float k = 1.0f - expf(-dt / BOT_ACCEL_T);
-		v.x += (in->mx - v.x) * k;
-		v.z += (in->mz - v.z) * k;
+		if (a->fly <= 0.0f) {                              /* thrown bots are balls in the air: no walking */
+			float k = 1.0f - expf(-dt / BOT_ACCEL_T);
+			v.x += (in->mx - v.x) * k;
+			v.z += (in->mz - v.z) * k;
+		}
 		a->vel = v3clamp(v, MAX_BODY_SPEED);
 		for (int h = 0; h < 2; h++) a->hand[h].launch = v3(0, 0, 0);
 		a->pos = v3add(a->pos, v3mul(a->vel, dt));
-		body_collide(a, false);
+		body_collide(a, a->fly > 0.0f);
 	} else {
 		/* 5) Body velocity.  Gravity always acts.  A hand hanging from a surface, pushing
 		 *    on a floor-like surface, or pinched between two walls replaces the velocity with
@@ -1731,8 +1852,10 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 
 	/* 7) elbows + out-of-bounds safety */
 	for (int h = 0; h < 2; h++) a->hand[h].elbow = arm_elbow(a, h, shoulder_pos(a, h), a->hand[h].H);
-	if (a->pos.y < -12.0f || fabsf(a->pos.x) > 60.0f || fabsf(a->pos.z) > 60.0f)
+	if (a->pos.y < -12.0f || fabsf(a->pos.x) > 60.0f || fabsf(a->pos.z) > 60.0f) {
+		for (int h = 0; h < 2; h++) release_hand(a, h);
 		place_actor(e, e == 0 ? g_spawnNode : random_node());
+	}
 }
 
 /* ---------------------------------------------------------------------------
@@ -1897,7 +2020,7 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 	bot_stance(in, 0.1f);
 	if (!b->alive) return;
 
-	if (b->holder >= 0) {                                     /* caught: flail */
+	if (b->holder >= 0 || b->fly > 0.0f) {                    /* caught or thrown: flail */
 		for (int h = 0; h < 2; h++) {
 			in->sx[h] = sinf(g_time * 9.0f + (float)h * 2.4f) * 0.9f;
 			in->sz[h] = cosf(g_time * 7.0f + (float)h) * 0.8f;
@@ -1910,7 +2033,6 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 	b->think -= DT;
 	b->goalAge += DT;
 	if (b->cool > 0.0f) b->cool -= DT;
-	if (b->stun > 0.0f) b->stun -= DT;
 	bool running = (g_phase == PH_RUNNING);
 	if (g_phase == PH_END || (b->monster && !running) || b->stun > 0.0f) {
 		b->stuckT = 0.0f; b->stuckN = 0; b->stuckPos = b->pos;
@@ -1998,7 +2120,7 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 			stale = true;                                     /* the monster could beat me there now */
 		if (stale) {
 			bot_pick_escape(b, myNode);
-			b->think = (g_dmField[myNode] < 10) ? 0.35f : 1.0f;
+			b->think = ((g_dmField[myNode] < 10) ? 0.35f : 1.0f) * (0.75f + 0.5f * frand01());   /* a little random so bots never plan together */
 		}
 		bot_path_wish(b, &wish);
 	}
@@ -2049,6 +2171,7 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 static void start_round(void)
 {
 	g_round++;
+	g_quality = 0; g_slowFrames = 0;               /* start every round at full detail; it drops again if the game struggles */
 	g_monster = rand() % NUM_ACTORS;
 	memset(g_gib, 0, sizeof(g_gib));
 	g_deadT = 0.0f; g_hurt = 0.0f; g_catcher = -1;
@@ -2080,6 +2203,7 @@ static void start_round(void)
 		a->pitch = (e == 0) ? keepPitch : 0.0f;
 		a->goal = nodeOf[e];
 		a->target = -1;
+		a->think = frand01() * 0.6f;               /* so the bots do not all plan their routes in the same frame */
 		place_actor(e, nodeOf[e]);
 	}
 	g_spawnNode = nodeOf[0];
@@ -2148,6 +2272,7 @@ static void reset_player(void)       /* B button */
 {
 	Actor *a = &g_act[0];
 	if (!a->alive || a->holder >= 0) return;
+	for (int h = 0; h < 2; h++) release_hand(a, h);          /* never leave somebody stuck in a hand that is gone */
 	place_actor(0, g_spawnNode);
 }
 
@@ -2425,6 +2550,8 @@ static void hud_build(void)
 	vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 8, 2, buf, C_CREAM);
 	snprintf(buf, sizeof(buf), "ROUND %d", g_round);
 	vb_text_sh(b, 8, 28, 1, buf, C_GREY);
+	snprintf(buf, sizeof(buf), "%d FPS Q%d", (int)(g_fps + 0.5f), g_quality);      /* Q0 = full detail, Q2 = the game lowered detail to keep up */
+	vb_text_sh(b, 392.0f - (float)text_w(buf, 1), 230, 1, buf, g_fps < 50.0f ? C_YELLOW : C_GREY);
 
 	/* intermission: big countdown */
 	if (g_phase == PH_INTERMISSION) {
@@ -2465,7 +2592,8 @@ static void hud_build(void)
 		int vi = me->hand[0].held >= 0 ? me->hand[0].held : me->hand[1].held;
 		if (vi >= 0) {
 			bool both = (me->hand[0].held == vi && me->hand[1].held == vi);
-			vb_text_c(b, 200, 190, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH BOTH HANDS TO RIP", C_CREAM, true);
+			vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH BOTH HANDS TO RIP", C_CREAM, true);
+			vb_text_c(b, 200, 198, 1, "OR SWING AND LET GO TO THROW", C_YELLOW, true);
 			vb_bar(b, 100, 216, 200, 9, g_act[vi].tear, C_RED);
 		}
 	}
@@ -2678,7 +2806,8 @@ static void ui_build(void)
 				"HOLD X: CONTROLS   Y: ARM MODE",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
 				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
-				"ARMS APART TO RIP THEM. HOLDING IS SAFE."
+				"ARMS APART TO RIP THEM. HOLDING IS SAFE.",
+				"SWING YOUR ARMS, LET GO = THROW THEM!"
 			};
 			static const char *k_helpOld[] = {
 				"OLD 3DS MODE (AUTO-RESET ALWAYS ON)",
@@ -2690,10 +2819,11 @@ static void ui_build(void)
 				"HOLD X: CONTROLS   MENU: SETTINGS",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
 				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
-				"ARMS APART TO RIP THEM. HOLDING IS SAFE."
+				"ARMS APART TO RIP THEM. HOLDING IS SAFE.",
+				"SWING YOUR ARMS, LET GO = THROW THEM!"
 			};
 			const char **k_help = g_o3ds ? k_helpOld : k_helpNew;
-			for (int i = 0; i < 10; i++) vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, k_help[i], i >= 7 ? C_YELLOW : C_CREAM);
+			for (int i = 0; i < 11; i++) vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, k_help[i], i >= 7 ? C_YELLOW : C_CREAM);
 		}
 	} else {
 		/* touch pad */
@@ -2874,6 +3004,44 @@ static float g_camYaw, g_camPitch;
 static V3    g_specPos;
 static bool  g_specInit = false;
 
+static V3    g_camFwd, g_camRight, g_camUp;
+static float g_tanV = 0.8f, g_tanH = 1.3f, g_secV = 1.3f, g_secH = 1.6f;
+
+/* once per frame: the camera's axes and view pyramid, used to skip what you can not see */
+static void update_view(void)
+{
+	float cy = cosf(g_camYaw), sy = sinf(g_camYaw), cp = cosf(g_camPitch), sp = sinf(g_camPitch);
+	g_camFwd = v3(-sy * cp, sp, -cy * cp);
+	g_camRight = v3(cy, 0.0f, -sy);
+	g_camUp = v3cross(g_camRight, g_camFwd);
+	g_tanV = tanf(0.5f * g_fovCur * DEG2RAD) * 1.10f;               /* a little slack (screen shake, 3D eyes) */
+	g_tanH = g_tanV * C3D_AspectRatioTop;
+	g_secV = sqrtf(1.0f + g_tanV * g_tanV);
+	g_secH = sqrtf(1.0f + g_tanH * g_tanH);
+}
+
+/* could a ball of this radius at p be on screen at all? */
+static bool in_view(V3 p, float rad)
+{
+	V3 d = v3sub(p, g_camEye);
+	float z = v3dot(d, g_camFwd);
+	if (z < -rad) return false;
+	float zz = fmaxf(z, 0.0f);
+	if (fabsf(v3dot(d, g_camRight)) > zz * g_tanH + rad * g_secH) return false;
+	if (fabsf(v3dot(d, g_camUp)) > zz * g_tanV + rad * g_secV) return false;
+	return true;
+}
+
+/* sphere detail for something at p: 0 smooth (close) .. 2 rough (far).  `extra` makes small parts rougher;
+ * g_quality makes everything rougher when the game is struggling. */
+static int lod_at(V3 p, int extra)
+{
+	float d = v3len(v3sub(p, g_camEye));
+	int l = (d < 3.0f) ? 0 : ((d < 9.0f) ? 1 : 2);
+	l += extra + g_quality;
+	return l > 2 ? 2 : l;
+}
+
 static void draw_range(const M4 *mvp, int tex, int first, int count, const float tint[4])
 {
 	if (count <= 0) return;
@@ -2900,6 +3068,7 @@ static void draw_shadow(const M4 *vp, V3 p, float radius, float strength)
 	float h = fmaxf(0.0f, p.y - gy);
 	float a = strength * clampf(1.0f - h / 6.0f, 0.0f, 1.0f);
 	if (a < 0.03f) return;
+	if (!in_view(v3(p.x, gy, p.z), radius * 1.4f + 0.3f)) return;
 	float size = radius * 2.0f * (1.0f + 0.12f * h);
 	V3 right = v3(1, 0, 0);
 	V3 fwd = v3cross(right, n);
@@ -2933,11 +3102,12 @@ static void draw_layer(const M4 *proj, float focal, float fovDeg, float pxW, flo
 	draw_range(&mvp, T_FONT, start, count, k_white);
 }
 
-static void draw_sphere(const M4 *vp, V3 c, float radius, int tex, const float tint[4])
+static void draw_sphere(const M4 *vp, V3 c, float radius, int lod, int tex, const float tint[4])
 {
+	lod = clampi(lod, 0, 2);
 	M4 m = m4_basis(v3(2.0f * radius, 0, 0), v3(0, 2.0f * radius, 0), v3(0, 0, 2.0f * radius), c);
 	M4 mvp = m4_mul(vp, &m);
-	draw_range(&mvp, tex, g_sphereStart, g_sphereCount, tint);
+	draw_range(&mvp, tex, g_sphereStart[lod], g_sphereCount[lod], tint);
 }
 
 /* a box stretched between two points (arm segment) */
@@ -2973,7 +3143,8 @@ static const float k_state[4][4] = {
 };
 
 /* The same player model for everybody: body, head, jointed arms, round hands.
- * You see your own body from the inside (no head) so the camera stays clear. */
+ * You see your own body from the inside (no head) so the camera stays clear.
+ * Spheres get rougher with distance (and when the game is struggling) to save GPU time. */
 static void draw_actor(const M4 *vp, int e)
 {
 	const Actor *a = &g_act[e];
@@ -2983,14 +3154,14 @@ static void draw_actor(const M4 *vp, int e)
 	const float k = a->monster ? 1.25f : 1.0f;
 	V3 f = yaw_rot(v3(0, 0, 1), a->yaw), r = yaw_rot(v3(1, 0, 0), a->yaw);
 	V3 torso = v3add(a->pos, v3(0, -0.24f, 0));
-	draw_sphere(vp, torso, 0.26f * (self ? 1.0f : k), fur, k_white);
+	draw_sphere(vp, torso, 0.26f * (self ? 1.0f : k), lod_at(a->pos, self ? 1 : 0), fur, k_white);
 	if (!self) {
 		V3 head = v3add(a->pos, v3add(v3mul(f, 0.08f * k), v3(0, 0.20f * k, 0)));
-		draw_sphere(vp, head, 0.16f * k, fur, k_white);
-		if (a->monster) {                                   /* glowing eyes */
+		draw_sphere(vp, head, 0.16f * k, lod_at(head, 0), fur, k_white);
+		if (a->monster && g_quality < 2) {                  /* glowing eyes */
 			static const float yel[4] = { 1.0f, 0.95f, 0.1f, 1.0f };
 			for (int s = -1; s <= 1; s += 2)
-				draw_sphere(vp, v3add(head, v3add(v3mul(f, 0.13f * k), v3add(v3mul(r, 0.065f * (float)s * k), v3(0, 0.03f, 0)))), 0.04f * k, T_WHITE, yel);
+				draw_sphere(vp, v3add(head, v3add(v3mul(f, 0.13f * k), v3add(v3mul(r, 0.065f * (float)s * k), v3(0, 0.03f, 0)))), 0.04f * k, 2, T_WHITE, yel);
 		}
 	}
 	const float hk = a->monster ? 1.25f : 1.0f;
@@ -2999,8 +3170,8 @@ static void draw_actor(const M4 *vp, int e)
 		float fist = a->hand[h].grabbed ? 0.85f : 1.0f;
 		draw_limb(vp, S, E, 0.075f * hk, fur, k_white);
 		draw_limb(vp, E, H, 0.065f * hk, fur, k_white);
-		draw_sphere(vp, E, ELBOW_R * hk, fur, k_white);
-		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk, fur, k_white);
+		draw_sphere(vp, E, ELBOW_R * hk, lod_at(E, 1), fur, k_white);
+		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk, lod_at(H, 0), fur, k_white);
 	}
 }
 
@@ -3014,8 +3185,11 @@ static void draw_actor_overlay(const M4 *vp, int e)
 	if (a->monster || a->holder >= 0) {
 		float al = a->monster ? 0.38f : 0.25f + 0.5f * a->tear;
 		float tint[4] = { a->monster ? 1.0f : 0.85f, a->monster ? 0.10f : 0.0f, 0.05f, al };
-		draw_sphere(vp, v3add(a->pos, v3(0, -0.24f, 0)), 0.26f * (self ? 1.0f : k) * 1.07f, T_WHITE, tint);
-		if (!self) draw_sphere(vp, v3add(a->pos, v3add(v3mul(f, 0.08f * k), v3(0, 0.20f * k, 0))), 0.16f * k * 1.07f, T_WHITE, tint);
+		draw_sphere(vp, v3add(a->pos, v3(0, -0.24f, 0)), 0.26f * (self ? 1.0f : k) * 1.07f, lod_at(a->pos, 1), T_WHITE, tint);
+		if (!self) {
+			V3 head = v3add(a->pos, v3add(v3mul(f, 0.08f * k), v3(0, 0.20f * k, 0)));
+			draw_sphere(vp, head, 0.16f * k * 1.07f, lod_at(head, 1), T_WHITE, tint);
+		}
 	}
 	const float hk = a->monster ? 1.25f : 1.0f;
 	for (int h = 0; h < 2; h++) {
@@ -3024,10 +3198,12 @@ static void draw_actor_overlay(const M4 *vp, int e)
 		float fist = (st == 2) ? 0.85f : 1.0f;
 		float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
 		V3 S = shoulder_pos(a, h), E = a->hand[h].elbow, H = a->hand[h].H;
-		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk * 1.07f, T_WHITE, k_state[st]);
-		draw_limb(vp, S, E, 0.085f * hk, T_WHITE, tint);
-		draw_limb(vp, E, H, 0.075f * hk, T_WHITE, tint);
-		draw_sphere(vp, E, ELBOW_R * hk * 1.12f, T_WHITE, tint);
+		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk * 1.07f, lod_at(H, 1), T_WHITE, k_state[st]);
+		if (self || g_quality == 0) {                       /* arm shells: you, or when the game runs fine */
+			draw_limb(vp, S, E, 0.085f * hk, T_WHITE, tint);
+			draw_limb(vp, E, H, 0.075f * hk, T_WHITE, tint);
+			draw_sphere(vp, E, ELBOW_R * hk * 1.12f, 2, T_WHITE, tint);
+		}
 	}
 }
 
@@ -3036,7 +3212,7 @@ static void draw_gib(const M4 *vp, const Gib *g)
 	static const float tint[4] = { 1.0f, 0.55f, 0.55f, 1.0f };
 	float sc = clampf(g->life / 1.5f, 0.0f, 1.0f);
 	if (g->shape == 0) {
-		draw_sphere(vp, g->p, g->r * sc, T_FUR0 + g->skin, tint);
+		draw_sphere(vp, g->p, g->r * sc, lod_at(g->p, 1), T_FUR0 + g->skin, tint);
 	} else {
 		V3 ax = v3(cosf(g->ang) * 0.27f * sc, 0.0f, sinf(g->ang) * 0.27f * sc);
 		draw_limb(vp, v3sub(g->p, ax), v3add(g->p, ax), 0.11f * sc, T_FUR0 + g->skin, tint);
@@ -3086,20 +3262,21 @@ static void render_scene(void)
 	/* drop shadows under bodies and your hands (blended, no depth writes) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 	if (g_act[0].alive) for (int h = 0; h < 2; h++) draw_shadow(&vp, g_act[0].hand[h].H, 0.16f, 0.55f);
-	for (int i = 0; i < NUM_ACTORS; i++)
-		if (g_act[i].alive && v3len(v3sub(g_act[i].pos, g_camEye)) < 24.0f) draw_shadow(&vp, g_act[i].pos, 0.35f, 0.6f);
+	if (g_quality < 2)
+		for (int i = 0; i < NUM_ACTORS; i++)
+			if (g_act[i].alive && v3len(v3sub(g_act[i].pos, g_camEye)) < 24.0f) draw_shadow(&vp, g_act[i].pos, 0.35f, 0.6f);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 
 	/* everybody (including you) + torn-apart pieces */
 	for (int i = 0; i < NUM_ACTORS; i++)
-		if (i == 0 || v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f) draw_actor(&vp, i);
+		if (i == 0 || (v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f && in_view(g_act[i].pos, 1.7f))) draw_actor(&vp, i);
 	for (int i = 0; i < MAX_GIBS; i++)
-		if (g_gib[i].on) draw_gib(&vp, &g_gib[i]);
+		if (g_gib[i].on && in_view(g_gib[i].p, 0.5f)) draw_gib(&vp, &g_gib[i]);
 
 	/* colour shells (blended over the fur) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 	for (int i = 0; i < NUM_ACTORS; i++)
-		if (i == 0 || v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f) draw_actor_overlay(&vp, i);
+		if (i == 0 || (v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f && in_view(g_act[i].pos, 1.7f))) draw_actor_overlay(&vp, i);
 
 	/* screen-edge vignettes (no depth test) */
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -3158,6 +3335,8 @@ int main(int argc, char **argv)
 		bool isNew = true;
 		if (R_SUCCEEDED(APT_CheckNew3DS(&isNew))) g_hwOld = !isNew;
 	}
+	/* New 3DS: homebrew starts on the OLD 3DS speed (268 MHz).  This switches on the full 804 MHz CPU + L2 cache. */
+	if (!g_hwOld) osSetSpeedupEnable(true);
 	apply_console_mode();
 #ifdef HAVE_IRRST
 	if (!g_hwOld) { irrstInit(); g_irrstOn = true; }     /* the C-Stick / ZL / ZR service only exists on a New 3DS */
@@ -3215,7 +3394,17 @@ int main(int argc, char **argv)
 		printf("Init failed (texture/vertex memory).\nPress START to exit.\n");
 	}
 
+	u64 lastTick = svcGetSystemTick();
 	while (aptMainLoop()) {
+		/* how long did the last frame really take?  A slow frame runs the game twice instead of in slow motion */
+		u64 nowTick = svcGetSystemTick();
+		float realDt = (float)(nowTick - lastTick) / (float)SYSCLOCK_ARM11;
+		lastTick = nowTick;
+		int steps = clampi((int)(realDt / DT + 0.5f), 1, 2);
+		if (realDt > 0.0005f) g_fps += (clampf(1.0f / realDt, 1.0f, 120.0f) - g_fps) * 0.08f;
+		if (realDt > DT * 1.4f && realDt < 0.5f) g_slowFrames += 2; else if (g_slowFrames > 0) g_slowFrames--;
+		if (g_slowFrames >= 24 && g_quality < 2) { g_quality++; g_slowFrames = 0; }     /* keep missing 60 fps: draw less */
+
 		hidScanInput();
 		u32 down = hidKeysDown();
 		u32 held = hidKeysHeld();
@@ -3239,13 +3428,15 @@ int main(int argc, char **argv)
 		float dyaw, dpitch;
 		process_gyro(raw, &dyaw, &dpitch);
 
-		update_game(&in, dyaw + dpadYaw, dpitch + dpadPitch);
+		for (int st = 0; st < steps; st++)         /* snap-turns only happen once, smooth turning every step */
+			update_game(&in, dyaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch);
 
 		/* settings auto-save (debounced so rapid taps make one write) */
 		if (g_saveDirty && --g_saveDelay <= 0) save_game();
 
 		update_camera();
 		update_fov();
+		update_view();
 		float iod = osGet3DSliderState() * STEREO_IOD_MAX;
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        /* locks to the 60 Hz refresh */
