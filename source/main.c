@@ -8,7 +8,8 @@
  *    ramps up to a mezzanine and a tower, and small crawl holes through walls.
  *    You + 5 bots.  Every round one random player is the MONSTER.
  *    Monster: grab a runner and HOLD them (that is safe).  To RIP them apart
- *             you must hold with BOTH hands and pull your arms apart.
+ *             you must hold with BOTH hands and pull your arms apart: the body stretches out
+ *             like taffy between your hands, then tears in two (head + chest / belly).
  *             Or swing your arms and LET GO to THROW them like a ball.
  *    Runner:  survive until the timer runs out.
  *    Bots use the same arms / grabbing / ripping as you (a virtual controller), but
@@ -1408,6 +1409,7 @@ typedef struct {
 	int   skin;
 	int   holder;                 /* monster actor holding me, or -1             */
 	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
+	float stretch;                /* body stretch while it is pulled apart between two hands (1 = normal) */
 	V3    throwVel;               /* smoothed velocity while being held = what a throw launches with */
 	float heldFor;                /* seconds I have been held                    */
 	float fly;                    /* >0: I was thrown and fly like a ball (seconds left) */
@@ -1471,6 +1473,17 @@ typedef struct { V3 p, v; float r, life, ang, spin; int skin, shape; bool on; } 
 
 enum { PH_INTERMISSION, PH_RUNNING, PH_END };
 static Gib   g_gib[MAX_GIBS];
+
+/* The two halves of a body that was torn apart: they stay in the monster's hands for a moment, then drop and tumble. */
+#define MAX_HALVES   8
+#define HALF_HOLD_T  0.9f
+typedef struct {
+	V3    p, v, up, hint, axis;     /* up = from the belly end toward the head end; hint = which way the face looks */
+	float ang, spin, life, hold, r;
+	int   skin, kind, holder, hand; /* kind 0 = head + chest, 1 = belly   */
+	bool  on;
+} Half;
+static Half  g_half[MAX_HALVES];
 static int   g_phase = PH_INTERMISSION, g_round = 0, g_monster = 0;    /* monster: 0 = you, 1..5 = bots */
 static float g_phaseT = 0.0f, g_deadT = 0.0f;
 static int   g_wins = 0, g_losses = 0, g_spawnNode = 0;
@@ -1498,15 +1511,73 @@ static void spawn_gib(V3 p, V3 v, float r, int skin, int shape)
 	}
 }
 
-/* a cartoon "torn apart": the body falls into head / torso / arms / hands / chunks */
+/* rotate v around the unit axis k */
+static V3 rot_axis(V3 v, V3 k, float ang)
+{
+	float c = cosf(ang), s = sinf(ang);
+	return v3add(v3add(v3mul(v, c), v3mul(v3cross(k, v), s)), v3mul(k, v3dot(k, v) * (1.0f - c)));
+}
+
+static void spawn_half(V3 p, V3 up, V3 hint, int skin, int kind, int holder, int hand)
+{
+	int slot = 0;
+	for (int i = 0; i < MAX_HALVES; i++) {
+		if (!g_half[i].on) { slot = i; break; }
+		if (g_half[i].life < g_half[slot].life) slot = i;
+	}
+	Half *h = &g_half[slot];
+	memset(h, 0, sizeof(*h));
+	V3 ax = v3(frand01() - 0.5f, 0.0f, frand01() - 0.5f);
+	h->axis = (v3len(ax) > 0.05f) ? v3norm(ax) : v3(1, 0, 0);
+	h->p = p; h->up = up; h->hint = hint;
+	h->spin = (frand01() - 0.5f) * 5.0f;
+	h->life = 14.0f; h->hold = HALF_HOLD_T;
+	h->r = (kind == 0) ? 0.30f : 0.22f;
+	h->skin = skin; h->kind = kind; h->holder = holder; h->hand = hand;
+	h->on = true;
+}
+
+static void halves_update(void)
+{
+	for (int i = 0; i < MAX_HALVES; i++) {
+		Half *h = &g_half[i];
+		if (!h->on) continue;
+		h->life -= DT;
+		if (h->life <= 0.0f) { h->on = false; continue; }
+		if (h->hold > 0.0f) {                                   /* still held up in the monster's hand */
+			h->hold -= DT;
+			V3 target = v3add(g_act[h->holder].hand[h->hand].H, v3mul(h->up, h->kind == 0 ? -0.18f : 0.12f));
+			V3 np = v3add(h->p, v3mul(v3sub(target, h->p), 0.5f));
+			h->v = v3clamp(v3mul(v3sub(np, h->p), 1.0f / DT), 12.0f);
+			h->p = np;
+			h->ang += h->spin * 0.3f * DT;
+			continue;
+		}
+		h->v.y -= GRAVITY * DT;
+		h->p = v3add(h->p, v3mul(h->v, DT));
+		h->ang += h->spin * DT;
+		for (int it = 0; it < 2; it++) {
+			const short *lst; int ln = grid_list(h->p, &lst);
+			for (int k = 0; k < ln; k++) {
+				V3 n; float pen;
+				if (!sphere_vs_solid(&g_solids[lst[k]], h->p, h->r, &n, &pen)) continue;
+				h->p = v3add(h->p, v3mul(n, pen));
+				float vn = v3dot(h->v, n);
+				if (vn < 0.0f) h->v = v3sub(h->v, v3mul(n, 1.30f * vn));
+				if (n.y > 0.6f) { h->v.x *= 0.95f; h->v.z *= 0.95f; h->spin *= 0.94f; }
+			}
+		}
+	}
+}
+
+/* a cartoon "torn apart": the cut spills red chunks and the arms fly off (the two halves are separate, see spawn_half) */
 static void rip_apart(V3 c, V3 away, int skin)
 {
-	static const float oy[10] = { 0.45f, 0.10f, 0.15f, 0.15f, 0.0f, 0.0f, 0.2f, 0.0f, 0.3f, -0.1f };
-	static const float rr[10] = { 0.17f, 0.27f, 0.10f, 0.10f, 0.11f, 0.11f, 0.07f, 0.07f, 0.07f, 0.07f };
-	static const int   sh[10] = { 0, 0, 1, 1, 0, 0, 0, 0, 0, 0 };
-	for (int i = 0; i < 10; i++) {
-		V3 v = v3((frand01() - 0.5f) * 5.0f + away.x * 2.0f, 2.0f + frand01() * 4.0f, (frand01() - 0.5f) * 5.0f + away.z * 2.0f);
-		spawn_gib(v3add(c, v3(0, oy[i], 0)), v, rr[i], skin, sh[i]);
+	for (int i = 0; i < 9; i++) {
+		V3 v = v3((frand01() - 0.5f) * 4.0f + away.x * 1.5f, 1.5f + frand01() * 3.0f, (frand01() - 0.5f) * 4.0f + away.z * 1.5f);
+		int shape = (i < 2) ? 1 : 2;                              /* 2 arms, 7 red chunks */
+		V3 o = v3((frand01() - 0.5f) * 0.3f, (frand01() - 0.5f) * 0.3f, (frand01() - 0.5f) * 0.3f);
+		spawn_gib(v3add(c, o), v, shape == 1 ? 0.10f : 0.06f + 0.03f * frand01(), skin, shape);
 	}
 }
 
@@ -1565,7 +1636,18 @@ static void rip_actor(int vi, int by, V3 away)
 {
 	Actor *v = &g_act[vi];
 	if (!v->alive) return;
-	rip_apart(v->pos, away, v->skin);
+	{                                       /* the body tears in two: each half stays in one of the monster's hands for a moment */
+		const Actor *m = &g_act[by];
+		V3 ha = m->hand[0].H, hb = m->hand[1].H;
+		V3 u = v3sub(ha, hb);
+		u = (v3len(u) > 0.2f) ? v3norm(u) : yaw_rot(v3(-1, 0, 0), m->yaw);
+		V3 hint = v3sub(m->pos, v->pos);
+		hint.y = 0.0f;
+		hint = (v3len(hint) > 0.05f) ? v3norm(hint) : yaw_rot(v3(0, 0, -1), v->yaw);
+		spawn_half(v3sub(ha, v3mul(u, 0.18f)), u, hint, v->skin, 0, by, 0);
+		spawn_half(v3add(hb, v3mul(u, 0.12f)), u, hint, v->skin, 1, by, 1);
+		rip_apart(v3mul(v3add(ha, hb), 0.5f), away, v->skin);
+	}
 	v->alive = false;
 	v->holder = -1;
 	for (int e = 0; e < NUM_ACTORS; e++)
@@ -1695,7 +1777,7 @@ static void place_actor(int e, int node)
 	a->pos = v3(p.x, p.y + 0.9f, p.z);
 	a->vel = v3(0, 0, 0);
 	a->holder = -1; a->tear = 0.0f; a->tearBase = 1e9f; a->injured = false; a->stun = 0.0f;
-	a->fly = 0.0f; a->heldFor = 0.0f; a->throwVel = v3(0, 0, 0);
+	a->fly = 0.0f; a->heldFor = 0.0f; a->throwVel = v3(0, 0, 0); a->stretch = 1.0f;
 	a->stuckT = 0.0f; a->stuckPos = a->pos;
 	float reach = (e == 0) ? ARM_REACH * st_reach() : ARM_REACH;
 	for (int h = 0; h < 2; h++) {
@@ -1733,6 +1815,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 	a->yaw = wrap_pi(a->yaw + dyaw);
 	a->pitch = clampf(a->pitch + dpitch, -1.50f, 1.50f);
 	if (a->stun > 0.0f) a->stun -= dt;
+	if (a->holder < 0 && a->stretch != 1.0f) a->stretch += (1.0f - a->stretch) * 0.25f;   /* a body springs back once it is let go */
 	if (a->fly > 0.0f) {                                    /* thrown: flight timer */
 		a->fly -= dt;
 		if (a->fly <= 0.0f) end_flight(a);
@@ -1840,13 +1923,14 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 		if (both) {
 			float sep = v3len(v3sub(a->hand[0].H, a->hand[1].H));
 			if (v->tearBase > 1e8f) v->tearBase = sep; else v->tearBase = fminf(v->tearBase, sep);
+			v->stretch += (clampf(1.0f + 1.55f * (sep - v->tearBase), 1.0f, 3.4f) - v->stretch) * 0.35f;   /* holding is normal; pulling the hands apart stretches the body out between them */
 			float need = fminf(v->tearBase + RIP_PULL, RIP_MAX_SEP) - v->tearBase;   /* spread needed from the closest spacing */
 			float prog = clampf((sep - v->tearBase - 0.2f) / fmaxf(need - 0.2f, 0.3f), 0.0f, 1.0f);
 			v->tear += (prog - v->tear) * 0.35f;
 			if (prog > 0.0f) g_shake = fmaxf(g_shake, 0.12f + 0.4f * prog);
 			if (!v->injured && prog >= 0.5f) {
 				v->injured = true;
-				spawn_gib(v3add(v->pos, v3(0, 0.3f, 0)), v3(frand01() * 3.0f - 1.5f, 3.0f, frand01() * 3.0f - 1.5f), 0.10f, v->skin, 1);
+				spawn_gib(v3add(v->pos, v3(0, 0.3f, 0)), v3(frand01() * 3.0f - 1.5f, 3.0f, frand01() * 3.0f - 1.5f), 0.07f, v->skin, 2);
 			}
 			if (prog >= 1.0f) {
 				V3 away = v3norm(v3sub(v->pos, a->pos));
@@ -1856,6 +1940,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 		} else {
 			v->tearBase = 1e9f;
 			v->tear *= 0.9f;
+			v->stretch += (1.0f - v->stretch) * 0.2f;
 		}
 	}
 
@@ -2285,6 +2370,7 @@ static void start_round(void)
 	g_quality = 0; g_slowFrames = 0;               /* start every round at full detail; it drops again if the game struggles */
 	g_monster = rand() % NUM_ACTORS;
 	memset(g_gib, 0, sizeof(g_gib));
+	memset(g_half, 0, sizeof(g_half));
 	g_deadT = 0.0f; g_hurt = 0.0f; g_catcher = -1;
 
 	int centerNode = node_id(0, 5, 5);
@@ -2368,6 +2454,7 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		actor_step(e, &gi, dy, dp);
 	}
 	gibs_update();
+	halves_update();
 	round_update();
 	if (g_act[0].alive && g_act[0].holder >= 0) {        /* you are being held */
 		g_hurt = fmaxf(g_hurt, g_act[0].tear);
@@ -3255,16 +3342,10 @@ static const float k_state[4][4] = {
 
 /* ---- player model helpers ---- */
 
-/* local body frame (x right, y up, z forward) -> world.  r and f are the body's horizontal right / forward axes. */
-static inline V3 body_pt(V3 P, V3 r, V3 f, float x, float y, float z)
+/* a point in a head's own frame (r / uh / fh = its axes, sc = stretch, k = size) */
+static inline V3 head_pt(V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, float x, float y, float z)
 {
-	return v3(P.x + r.x * x + f.x * z, P.y + y, P.z + r.z * x + f.z * z);
-}
-
-/* a point in the head's own frame (the head tilts up / down with the player's look) */
-static inline V3 head_pt(V3 hc, V3 r, V3 uh, V3 fh, float k, float x, float y, float z)
-{
-	return v3add(hc, v3add(v3mul(r, x * k), v3add(v3mul(uh, y * k), v3mul(fh, z * k))));
+	return v3add(hc, v3add(v3mul(r, x * k * sc.x), v3add(v3mul(uh, y * k * sc.y), v3mul(fh, z * k * sc.z))));
 }
 
 /* an ellipsoid with its own axes (ax / ay / az are unit vectors, hx / hy / hz the half sizes) */
@@ -3293,6 +3374,74 @@ static void draw_limb_e(const M4 *vp, V3 a, V3 b, float thick, int lod, int tex,
 	draw_range(&mvp, tex, g_sphereStart[lod], g_sphereCount[lod], tint);
 }
 
+/* Body pose = the frame the model is drawn in.  Normally the body stands upright and faces its yaw.  While the
+ * monster pulls a held body apart, it is turned along the line between the monster's hands (head toward the
+ * left hand), centred between them and stretched out like taffy: sc = how much it is stretched along / across
+ * that line (the thickness shrinks as it gets longer, so the volume stays the same). */
+typedef struct { V3 org, r, up, f, sc, arm[2]; bool stretched; } Pose;
+
+static inline V3 pose_pt(const Pose *pz, float x, float y, float z)
+{
+	return v3add(pz->org, v3add(v3mul(pz->r, x * pz->sc.x), v3add(v3mul(pz->up, y * pz->sc.y), v3mul(pz->f, z * pz->sc.z))));
+}
+
+/* an ellipsoid fixed to the body: position and size follow the pose (and its stretch) */
+static void draw_ellp(const M4 *vp, const Pose *pz, float x, float y, float z, float hx, float hy, float hz, int lod, int tex, const float tint[4])
+{
+	draw_ell(vp, pose_pt(pz, x, y, z), pz->r, pz->up, pz->f, hx * pz->sc.x, hy * pz->sc.y, hz * pz->sc.z, lod, tex, tint);
+}
+
+static void actor_pose(const Actor *a, int e, Pose *pz)
+{
+	pz->org = a->pos;
+	pz->up = v3(0, 1, 0);
+	pz->f = yaw_rot(v3(0, 0, 1), a->yaw);
+	pz->r = yaw_rot(v3(1, 0, 0), a->yaw);
+	pz->sc = v3(1, 1, 1);
+	pz->arm[0] = pz->arm[1] = v3(0, 0, 0);
+	pz->stretched = false;
+	if (e == 0 || a->holder < 0 || a->stretch < 1.04f) return;       /* (you see your own body from the inside) */
+	const Actor *m = &g_act[a->holder];
+	V3 u = v3sub(m->hand[0].H, m->hand[1].H);
+	if (v3len(u) < 0.2f) return;
+	u = v3norm(u);
+	V3 hint = v3sub(m->pos, a->pos);
+	hint.y = 0.0f;                                                   /* the face keeps looking at the monster */
+	hint = (v3len(hint) > 0.05f) ? v3norm(hint) : pz->f;
+	V3 r = v3cross(hint, u);
+	if (v3len(r) < 0.1f) return;
+	float b = clampf((a->stretch - 1.0f) / 0.4f, 0.0f, 1.0f);       /* slide from the held spot to dead centre between the hands */
+	V3 mid = v3mul(v3add(m->hand[0].H, m->hand[1].H), 0.5f);
+	pz->org = v3add(a->pos, v3mul(v3sub(mid, a->pos), b));
+	pz->r = v3norm(r);
+	pz->up = u;
+	pz->f = v3cross(u, pz->r);
+	float s = a->stretch, w = 1.0f / sqrtf(s);
+	pz->sc = v3(w, s, w);
+	pz->stretched = true;
+	for (int h = 0; h < 2; h++) {                                    /* the arms ride along with their shoulders */
+		V3 s1 = pose_pt(pz, h == 0 ? -SHOULDER_X : SHOULDER_X, SHOULDER_Y, 0.0f);
+		pz->arm[h] = v3sub(s1, shoulder_pos(a, h));
+	}
+}
+
+/* Head, brow ridge, ears and the painted face.  hc = head centre, r / uh / fh = head axes, sc = stretch, k = size.
+ * tier 0 = everything, 1 = no brow, 2 = just the head. */
+static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, int tier, bool monster, int fur)
+{
+	static const float browTint[4] = { 0.50f, 0.45f, 0.42f, 1.0f };       /* the brow is the fur, just darker */
+	draw_ell(vp, hc, r, uh, fh, 0.145f * k * sc.x, 0.155f * k * sc.y, 0.150f * k * sc.z, tier, fur, k_white);
+	if (tier == 0)
+		draw_ell(vp, head_pt(hc, r, uh, fh, sc, k, 0.0f, 0.042f, 0.140f), r, uh, fh, 0.098f * k * sc.x, 0.022f * k * sc.y, 0.042f * k * sc.z, 2, fur, browTint);
+	if (tier <= 1) {
+		for (int s = -1; s <= 1; s += 2)
+			draw_ell(vp, head_pt(hc, r, uh, fh, sc, k, 0.152f * (float)s, 0.010f, -0.010f), r, uh, fh, 0.022f * k * sc.x, 0.046f * k * sc.y, 0.046f * k * sc.z, 2, fur, k_white);
+		M4 m = m4_basis(v3mul(r, 0.29f * k * sc.x), v3mul(uh, 0.31f * k * sc.y), v3mul(fh, 0.30f * k * sc.z), hc);
+		M4 mvp = m4_mul(vp, &m);
+		draw_range(&mvp, monster ? T_FACE_M : T_FACE, g_faceStart, g_faceCount, k_white);
+	}
+}
+
 /* The player model (same for you, the bots and the monster): a squat gorilla with a barrel chest and
  * belly, a head with brow ridge, ears and a painted face with a muzzle, thick jointed arms and round
  * fists.  (Like the real Gorilla Tag monkey it has no legs.)  You see your own body from the inside
@@ -3311,39 +3460,28 @@ static void draw_actor(const M4 *vp, int e)
 	const float k = a->monster ? 1.25f : 1.0f;          /* the monster is bigger                */
 	const float kb = self ? 1.0f : k;                   /* ... except for your own body          */
 	const int tier = self ? 0 : lod_at(a->pos, 0);
-	const V3 up = v3(0, 1, 0), P = a->pos;
-	const V3 f = yaw_rot(v3(0, 0, 1), a->yaw), r = yaw_rot(v3(1, 0, 0), a->yaw);
-	static const float browTint[4] = { 0.50f, 0.45f, 0.42f, 1.0f };       /* the brow is the fur, just darker */
+	Pose pz;
+	actor_pose(a, e, &pz);
 
 	/* torso: chest + belly close up, a single egg shape further away */
 	if (tier == 0) {
-		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.15f, 0.00f), r, up, f, 0.29f * kb, 0.19f * kb, 0.19f * kb, 1, fur, k_white);
-		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.28f, 0.03f), r, up, f, 0.23f * kb, 0.10f * kb, 0.20f * kb, 1, fur, k_white);
+		draw_ellp(vp, &pz, 0.0f, -0.15f, 0.00f, 0.29f * kb, 0.19f * kb, 0.19f * kb, 1, fur, k_white);
+		draw_ellp(vp, &pz, 0.0f, -0.28f, 0.03f, 0.23f * kb, 0.10f * kb, 0.20f * kb, 1, fur, k_white);
 	} else {
-		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.19f, 0.01f), r, up, f, 0.28f * kb, 0.23f * kb, 0.20f * kb, 2, fur, k_white);
+		draw_ellp(vp, &pz, 0.0f, -0.19f, 0.01f, 0.28f * kb, 0.23f * kb, 0.20f * kb, 2, fur, k_white);
 	}
 
 	/* head, brow ridge, ears and the painted face */
 	if (!self) {
 		const float pp = clampf(a->pitch, -0.6f, 0.6f), cp = cosf(pp), sp = sinf(pp);
-		const V3 fh = v3add(v3mul(f, cp), v3(0, sp, 0));        /* the head looks up / down with the player */
-		const V3 uh = v3add(v3(0, cp, 0), v3mul(f, -sp));
-		const V3 hc = body_pt(P, r, f, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f);
-		draw_ell(vp, hc, r, uh, fh, 0.145f * k, 0.155f * k, 0.150f * k, tier, fur, k_white);
-		if (tier == 0)
-			draw_ell(vp, head_pt(hc, r, uh, fh, k, 0.0f, 0.042f, 0.140f), r, uh, fh, 0.098f * k, 0.022f * k, 0.042f * k, 2, fur, browTint);
-		if (tier <= 1) {
-			for (int s = -1; s <= 1; s += 2)
-				draw_ell(vp, head_pt(hc, r, uh, fh, k, 0.152f * (float)s, 0.010f, -0.010f), r, uh, fh, 0.022f * k, 0.046f * k, 0.046f * k, 2, fur, k_white);
-			M4 m = m4_basis(v3mul(r, 0.29f * k), v3mul(uh, 0.31f * k), v3mul(fh, 0.30f * k), hc);
-			M4 mvp = m4_mul(vp, &m);
-			draw_range(&mvp, a->monster ? T_FACE_M : T_FACE, g_faceStart, g_faceCount, k_white);
-		}
+		const V3 fh = v3add(v3mul(pz.f, cp), v3mul(pz.up, sp));       /* the head looks up / down with the player */
+		const V3 uh = v3add(v3mul(pz.up, cp), v3mul(pz.f, -sp));
+		draw_head(vp, pose_pt(&pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f), pz.r, uh, fh, pz.sc, k, tier, a->monster, fur);
 	}
 
 	/* arms and fists */
 	for (int h = 0; h < 2; h++) {
-		V3 S = shoulder_pos(a, h), E = a->hand[h].elbow, H = a->hand[h].H;
+		V3 S = v3add(shoulder_pos(a, h), pz.arm[h]), E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
 		float fist = a->hand[h].grabbed ? 0.85f : 1.0f;
 		if (tier == 0) {
 			if (!self) draw_sphere(vp, S, 0.088f * k, 2, fur, k_white);                   /* shoulder */
@@ -3366,16 +3504,14 @@ static void draw_actor_overlay(const M4 *vp, int e)
 	const float k = a->monster ? 1.25f : 1.0f;
 	const float kb = self ? 1.0f : k;
 	const int tier = self ? 0 : lod_at(a->pos, 0);
-	const V3 up = v3(0, 1, 0), P = a->pos;
-	const V3 f = yaw_rot(v3(0, 0, 1), a->yaw), r = yaw_rot(v3(1, 0, 0), a->yaw);
+	Pose pz;
+	actor_pose(a, e, &pz);
 	if (a->monster || a->holder >= 0) {                     /* red shell round the body (and the head) */
 		float al = a->monster ? 0.38f : 0.25f + 0.5f * a->tear;
 		float tint[4] = { a->monster ? 1.0f : 0.85f, a->monster ? 0.10f : 0.0f, 0.05f, al };
-		draw_ell(vp, body_pt(P, r, f, 0.0f, -0.17f, 0.03f), r, up, f, 0.28f * kb * 1.07f, 0.25f * kb * 1.07f, 0.24f * kb * 1.07f, lod_at(P, 1), T_WHITE, tint);
-		if (!self) {
-			V3 hc = body_pt(P, r, f, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f);
-			draw_ell(vp, hc, r, up, f, 0.145f * k * 1.09f, 0.155f * k * 1.09f, 0.150f * k * 1.09f, lod_at(hc, 1), T_WHITE, tint);
-		}
+		draw_ellp(vp, &pz, 0.0f, -0.17f, 0.03f, 0.28f * kb * 1.07f, 0.25f * kb * 1.07f, 0.24f * kb * 1.07f, lod_at(a->pos, 1), T_WHITE, tint);
+		if (!self)
+			draw_ellp(vp, &pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f, 0.145f * k * 1.09f, 0.155f * k * 1.09f, 0.150f * k * 1.09f, lod_at(a->pos, 1), T_WHITE, tint);
 	}
 	const float hk = k;
 	for (int h = 0; h < 2; h++) {
@@ -3383,7 +3519,7 @@ static void draw_actor_overlay(const M4 *vp, int e)
 		if (st == 0) continue;
 		float fist = (st == 2) ? 0.85f : 1.0f;
 		float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
-		V3 S = shoulder_pos(a, h), E = a->hand[h].elbow, H = a->hand[h].H;
+		V3 S = v3add(shoulder_pos(a, h), pz.arm[h]), E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
 		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk * 1.07f, lod_at(H, 1), T_WHITE, k_state[st]);
 		if (tier == 0) {                                    /* arm shells: you, or anybody close by */
 			draw_limb_e(vp, S, E, 0.115f * hk * 1.16f, lod_at(E, 1), T_WHITE, tint);
@@ -3393,11 +3529,39 @@ static void draw_actor_overlay(const M4 *vp, int e)
 	}
 }
 
+/* One half of a torn body: the upper half (head + chest) or the lower half (belly), each with a raw red cut. */
+static void draw_half(const M4 *vp, const Half *h)
+{
+	float sc = clampf(h->life / 1.5f, 0.0f, 1.0f);
+	if (sc <= 0.02f) return;
+	const int fur = T_FUR0 + h->skin;
+	V3 up = rot_axis(h->up, h->axis, h->ang), hint = rot_axis(h->hint, h->axis, h->ang);
+	V3 r = v3cross(hint, up);
+	if (v3len(r) < 0.1f) r = v3cross(v3(0, 0, 1), up);
+	if (v3len(r) < 0.1f) r = v3(1, 0, 0);
+	r = v3norm(r);
+	V3 f = v3cross(up, r);
+	const int tier = lod_at(h->p, 0);
+	static const float wound[4] = { 0.78f, 0.05f, 0.06f, 1.0f };
+	if (h->kind == 0) {
+		draw_ell(vp, h->p, r, up, f, 0.29f * sc, 0.19f * sc, 0.19f * sc, tier == 0 ? 1 : 2, fur, k_white);
+		draw_ell(vp, v3sub(h->p, v3mul(up, 0.175f * sc)), r, up, f, 0.13f * sc, 0.03f * sc, 0.11f * sc, 2, T_WHITE, wound);
+		V3 hc = v3add(v3add(h->p, v3mul(up, 0.34f * sc)), v3mul(f, 0.09f * sc));
+		draw_head(vp, hc, r, up, f, v3(sc, sc, sc), 1.0f, tier, false, fur);
+	} else {
+		draw_ell(vp, h->p, r, up, f, 0.25f * sc, 0.12f * sc, 0.22f * sc, tier == 0 ? 1 : 2, fur, k_white);
+		draw_ell(vp, v3add(h->p, v3mul(up, 0.105f * sc)), r, up, f, 0.14f * sc, 0.03f * sc, 0.12f * sc, 2, T_WHITE, wound);
+	}
+}
+
 static void draw_gib(const M4 *vp, const Gib *g)
 {
 	static const float tint[4] = { 1.0f, 0.55f, 0.55f, 1.0f };
 	float sc = clampf(g->life / 1.5f, 0.0f, 1.0f);
-	if (g->shape == 0) {
+	if (g->shape == 2) {                                   /* red chunk */
+		static const float red[4] = { 0.80f, 0.06f, 0.06f, 1.0f };
+		draw_sphere(vp, g->p, g->r * sc, lod_at(g->p, 1), T_WHITE, red);
+	} else if (g->shape == 0) {
 		draw_sphere(vp, g->p, g->r * sc, lod_at(g->p, 1), T_FUR0 + g->skin, tint);
 	} else {
 		V3 ax = v3(cosf(g->ang) * 0.27f * sc, 0.0f, sinf(g->ang) * 0.27f * sc);
@@ -3458,6 +3622,8 @@ static void render_scene(void)
 		if (i == 0 || (v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f && in_view(g_act[i].pos, 1.7f))) draw_actor(&vp, i);
 	for (int i = 0; i < MAX_GIBS; i++)
 		if (g_gib[i].on && in_view(g_gib[i].p, 0.5f)) draw_gib(&vp, &g_gib[i]);
+	for (int i = 0; i < MAX_HALVES; i++)
+		if (g_half[i].on && in_view(g_half[i].p, 0.9f)) draw_half(&vp, &g_half[i]);
 
 	/* colour shells (blended over the fur) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
