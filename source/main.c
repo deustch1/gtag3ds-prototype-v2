@@ -18,6 +18,12 @@
  *             painted face, thick jointed arms, round fists.  The monster is bigger with an angry face.
  *             Detail drops with distance (and when the game struggles) so a crowd stays cheap.
  *
+ *  ONLINE  (start menu: ONLINE / OFFLINE)
+ *    Online = a free Cloudflare server (see server/worker.js), up to 6 real players, no bots.
+ *    The server runs the round clock and picks the monster; every 3DS runs its own body.
+ *    Type your server name once in the game (ONLINE > SET SERVER NAME) or in DEFAULT_SERVER_HOST below.
+ *    Uses the 3DS's own secure-connection service, so the build needs no extra libraries.
+ *
  *  CONTROLS
  *    Gyro ................ look.   SELECT = recenter,  hold SELECT 1.5 s = calibrate gyro
  *    D-Pad Left/Right .... turn            D-Pad Up/Down .... look up / down
@@ -64,6 +70,24 @@
 extern void hidCstickRead(circlePosition *pos) __attribute__((weak));
 #endif
 
+/* ---- Online play talks to the Cloudflare server through the 3DS's own secure-connection ("ssl:C")
+ * service, which is part of libctru - no extra library to install.  Only a very old libctru
+ * lacks it; then everything still works but ONLINE shows a message (OFFLINE is never affected). ---- */
+#if defined(__has_include)
+#  if __has_include(<3ds/services/sslc.h>)
+#    include <3ds/services/sslc.h>
+#    define HAVE_SSLC 1
+#  endif
+#endif
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <malloc.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 /* Compiled vertex shader (Makefile: picasso + bin2s from source/vshader.v.pica) */
 extern const u8  vshader_shbin[];
 extern const u32 vshader_shbin_size;
@@ -73,6 +97,16 @@ extern const u32 vshader_shbin_size;
 #endif
 
 #define TEXT_FLIP_V 0
+
+/* ---- ONLINE PLAY ------------------------------------------------------------------------
+ * Put the name of your Cloudflare server here (no https://), for example
+ *     #define DEFAULT_SERVER_HOST "gilla3ds-server.yourname.workers.dev"
+ * or leave it "" and type it inside the game instead (ONLINE > SET SERVER).  The name you type
+ * in the game is remembered on the SD card in sdmc:/gt3ds_server.txt and wins over this line. */
+#define DEFAULT_SERVER_HOST ""
+#ifndef SERVER_PATH
+#define SERVER_PATH "sdmc:/gt3ds_server.txt"
+#endif
 
 /* ---------------------------------------------------------------------------
  *  TUNING CONSTANTS  (safe to play with)
@@ -360,6 +394,407 @@ static void load_game(void)
 		if (s[2 + i] <= (u32)k_setMax[i]) *setting_slot(i) = (int)s[2 + i];
 	snprintf(g_saveStatus, sizeof(g_saveStatus), "SETTINGS LOADED");
 }
+
+/* which screen the game is on: the start menu, the "connecting" screen, or the game itself */
+enum { SC_MENU, SC_CONNECT, SC_GAME };
+static int  g_scene = SC_MENU;
+static char g_menuNote[80] = "";             /* a message shown on the start menu */
+
+/* ---------------------------------------------------------------------------
+ *  ONLINE, part 1: the connection.
+ *  A background thread opens a TLS connection to the Cloudflare server, upgrades it to a
+ *  WebSocket and then just shuffles small binary messages in and out through two queues.
+ *  The game never waits on the network: it only reads / writes those queues.
+ * ------------------------------------------------------------------------- */
+enum { NETS_OFF, NETS_CONNECTING, NETS_ONLINE, NETS_ERROR };
+#define NT_IN_N     48
+#define NT_OUT_N    24
+#define NT_MSG_MAX  480        /* biggest message we accept from the server */
+#define NT_OUT_MAX  80         /* biggest message we send                   */
+
+typedef struct { int len; u8 d[NT_MSG_MAX]; } NetMsg;
+typedef struct { int len; u8 d[NT_OUT_MAX]; } NetOutMsg;
+
+static struct {
+	volatile int state;        /* NETS_*                                        */
+	volatile int stop;         /* ask the thread to quit                        */
+	volatile int gen;          /* connection number: a thread of an older number quits on its own */
+	volatile int threads;      /* network threads that are still running (normally 0 or 1)         */
+	volatile u32 lastRx;       /* when the server last sent us something (ms, wraps)               */
+	volatile u32 startMs;      /* when this connection attempt began (ms, wraps)                   */
+	char      host[96];
+	char      status[80];      /* what to show the player                       */
+	LightLock lock;
+	bool      lockInit;
+	NetMsg    inq[NT_IN_N];  int inHead, inTail;
+	NetOutMsg outq[NT_OUT_N]; int outHead, outTail;
+	u8        pose[NT_OUT_MAX]; int poseLen; bool poseFresh;   /* only the newest pose is ever sent */
+	bool      socUp, sslUp;
+	u32      *socBuf;
+} g_nt;
+
+static bool g_online = false;      /* playing an online game (no bots)  */
+
+static void nt_set(int state, const char *fmt, ...)
+{
+	va_list ap;
+	LightLock_Lock(&g_nt.lock);
+	va_start(ap, fmt);
+	vsnprintf(g_nt.status, sizeof(g_nt.status), fmt, ap);
+	va_end(ap);
+	g_nt.state = state;
+	LightLock_Unlock(&g_nt.lock);
+}
+
+static int nt_get_status(char *dst, size_t n)
+{
+	int s;
+	if (!g_nt.lockInit) { snprintf(dst, n, "%s", ""); return NETS_OFF; }
+	LightLock_Lock(&g_nt.lock);
+	snprintf(dst, n, "%s", g_nt.status);
+	s = g_nt.state;
+	LightLock_Unlock(&g_nt.lock);
+	return s;
+}
+
+static void nt_push_in(const u8 *d, int len)             /* network thread -> game */
+{
+	if (len <= 0 || len > NT_MSG_MAX) return;
+	LightLock_Lock(&g_nt.lock);
+	int next = (g_nt.inHead + 1) % NT_IN_N;
+	if (next != g_nt.inTail) {
+		NetMsg *m = &g_nt.inq[g_nt.inHead];
+		m->len = len;
+		memcpy(m->d, d, (size_t)len);
+		g_nt.inHead = next;
+	}
+	LightLock_Unlock(&g_nt.lock);
+}
+
+static bool nt_pop(NetMsg *out)                           /* game: next message from the server */
+{
+	bool got = false;
+	if (!g_nt.lockInit) return false;
+	LightLock_Lock(&g_nt.lock);
+	if (g_nt.inTail != g_nt.inHead) {
+		*out = g_nt.inq[g_nt.inTail];
+		g_nt.inTail = (g_nt.inTail + 1) % NT_IN_N;
+		got = true;
+	}
+	LightLock_Unlock(&g_nt.lock);
+	return got;
+}
+
+static void nt_send_event(const u8 *d, int len)           /* game -> server, reliable one-shot */
+{
+	if (!g_nt.lockInit || g_nt.state != NETS_ONLINE || len <= 0 || len > NT_OUT_MAX) return;
+	LightLock_Lock(&g_nt.lock);
+	int next = (g_nt.outHead + 1) % NT_OUT_N;
+	if (next != g_nt.outTail) {
+		NetOutMsg *m = &g_nt.outq[g_nt.outHead];
+		m->len = len;
+		memcpy(m->d, d, (size_t)len);
+		g_nt.outHead = next;
+	}
+	LightLock_Unlock(&g_nt.lock);
+}
+
+static void nt_send_pose(const u8 *d, int len)            /* game -> server, newest wins */
+{
+	if (!g_nt.lockInit || g_nt.state != NETS_ONLINE || len <= 0 || len > NT_OUT_MAX) return;
+	LightLock_Lock(&g_nt.lock);
+	memcpy(g_nt.pose, d, (size_t)len);
+	g_nt.poseLen = len;
+	g_nt.poseFresh = true;
+	LightLock_Unlock(&g_nt.lock);
+}
+
+static u32 nt_rand(void)
+{
+	static u32 s = 0;
+	if (!s) s = (u32)svcGetSystemTick() | 1u;
+	s = s * 1664525u + 1013904223u;
+	return s ^ (u32)svcGetSystemTick();
+}
+
+
+/* WebSocket frame (client frames must be masked) */
+static int ws_make_frame(u8 *out, const u8 *pl, int n, int op)
+{
+	int o = 0;
+	out[o++] = (u8)(0x80 | op);
+	if (n < 126) out[o++] = (u8)(0x80 | n);
+	else { out[o++] = (u8)(0x80 | 126); out[o++] = (u8)(n >> 8); out[o++] = (u8)n; }
+	u32 r = nt_rand();
+	u8 mk[4] = { (u8)r, (u8)(r >> 8), (u8)(r >> 16), (u8)(r >> 24) };
+	memcpy(out + o, mk, 4);
+	o += 4;
+	for (int i = 0; i < n; i++) out[o + i] = (u8)(pl[i] ^ mk[i & 3]);
+	return o + n;
+}
+
+/* Look at the start of the receive buffer.  1 = a whole frame is there (header length *hl, payload length *pl),
+ * 0 = wait for more bytes, -1 = not something we understand. */
+static int ws_peek_frame(const u8 *rx, int rxn, int cap, int *op, int *hl, int *pl)
+{
+	if (rxn < 2) return 0;
+	*op = rx[0] & 0x0F;
+	int ml = rx[1] & 0x7F;
+	if (rx[1] & 0x80) return -1;                 /* servers never mask */
+	*hl = 2;
+	if (ml == 126) { if (rxn < 4) return 0; *pl = (rx[2] << 8) | rx[3]; *hl = 4; }
+	else if (ml == 127) return -1;
+	else *pl = ml;
+	if (*hl + *pl > cap) return -1;
+	return (rxn >= *hl + *pl) ? 1 : 0;
+}
+
+
+
+#ifdef HAVE_SSLC
+/* Everything below runs in the network thread.  `gen` is the number of THIS connection: when the
+ * game cancels (or starts again) the number changes, and a thread of an older number quits the
+ * next time the server sends it something, without touching the game's data any more. */
+#define NT_LIVE()      (g_nt.gen == gen && !g_nt.stop)
+#define NT_SET(...)    do { if (g_nt.gen == gen) nt_set(__VA_ARGS__); } while (0)
+#define NT_FAIL(...)   do { NT_SET(NETS_ERROR, __VA_ARGS__); goto done; } while (0)
+
+/* send everything through the secure link.  0 = ok */
+static int nt_ssl_write_all(sslcContext *c, const u8 *buf, int len)
+{
+	for (int guard = 0; len > 0 && guard < 64; guard++) {
+		int w = (int)sslcWrite(c, buf, (size_t)len);
+		if (w < 0) return w;
+		if (w == 0 || w >= len) return 0;          /* (0 = all sent, for versions that do not report a count) */
+		buf += w;
+		len -= w;
+	}
+	return len > 0 ? -2 : 0;
+}
+
+static void nt_thread(void *arg)
+{
+	const int gen = (int)(intptr_t)arg;
+	int fd = -1, ret = 0, rxn = 0;
+	struct addrinfo hints, *res = NULL;
+	sslcContext ctx;
+	bool haveCtx = false;
+	u8 rx[2048];
+	u8 txb[200];
+	char req[320];
+	char host[96];
+
+	snprintf(host, sizeof(host), "%s", g_nt.host);
+
+	/* 1) find the server */
+	NT_SET(NETS_CONNECTING, "FINDING SERVER...");
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	ret = getaddrinfo(host, "443", &hints, &res);
+	if (ret != 0 || !res) NT_FAIL("SERVER NAME NOT FOUND (%d) - CHECK WI-FI AND THE NAME", ret);
+	if (!NT_LIVE()) goto done;
+
+	/* 2) connect */
+	NT_SET(NETS_CONNECTING, "CONNECTING...");
+	fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+	if (fd < 0) NT_FAIL("COULD NOT OPEN A SOCKET (%d)", errno);
+	if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) NT_FAIL("COULD NOT REACH THE SERVER (%d)", errno);
+	freeaddrinfo(res);
+	res = NULL;
+	if (!NT_LIVE()) goto done;
+
+	/* 3) secure link (the 3DS does it for us; the certificate is not checked: the server has no
+	 *    secrets and a 3DS does not have an up-to-date list of trusted companies) */
+	NT_SET(NETS_CONNECTING, "SECURE HANDSHAKE...");
+	ret = (int)sslcCreateContext(&ctx, fd, SSLCOPT_DisableVerify, host);
+	if (R_FAILED(ret)) NT_FAIL("SECURE LINK SETUP FAILED (%08X)", (unsigned)ret);
+	haveCtx = true;
+	ret = (int)sslcStartConnection(&ctx, NULL, NULL);
+	if (R_FAILED(ret)) NT_FAIL("SECURE HANDSHAKE FAILED (%08X)", (unsigned)ret);
+	if (!NT_LIVE()) goto done;
+
+	/* 4) WebSocket upgrade */
+	NT_SET(NETS_CONNECTING, "JOINING GAME...");
+	ret = snprintf(req, sizeof(req),
+	               "GET /ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+	               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nUser-Agent: gt3ds\r\n\r\n",
+	               host);
+	ret = nt_ssl_write_all(&ctx, (const u8 *)req, ret);
+	if (ret < 0) NT_FAIL("COULD NOT SEND TO THE SERVER (%08X)", (unsigned)ret);
+	{
+		int hend = -1;
+		while (hend < 0) {
+			if (!NT_LIVE()) goto done;
+			if (rxn >= (int)sizeof(rx) - 1) NT_FAIL("BAD REPLY FROM SERVER");
+			ret = (int)sslcRead(&ctx, rx + rxn, sizeof(rx) - 1 - (size_t)rxn, false);
+			if (ret <= 0) NT_FAIL("NO ANSWER FROM SERVER (%08X)", (unsigned)ret);
+			rxn += ret;
+			rx[rxn] = 0;
+			char *he = strstr((char *)rx, "\r\n\r\n");
+			if (he) hend = (int)(he - (char *)rx) + 4;
+		}
+		if (strncmp((char *)rx, "HTTP/1.1 101", 12) != 0)
+			NT_FAIL("SERVER SAID %d - CHECK THE SERVER NAME", atoi((char *)rx + 9));
+		memmove(rx, rx + hend, (size_t)(rxn - hend));
+		rxn -= hend;
+	}
+
+	/* 5) connected.  The server sends a snapshot ~15 times a second; every time something arrives we
+	 *    cut it into messages for the game and answer with the newest pose (plus any rip / throw).
+	 *    (One thread does all the secure-link calls, so reading and writing never get in each other's way.) */
+	NT_SET(NETS_ONLINE, "CONNECTED");
+	g_nt.lastRx = (u32)osGetTime();
+	for (;;) {
+		/* cut complete WebSocket frames out of what we have */
+		for (;;) {
+			int op = 0, hl = 0, pl = 0;
+			int fr = ws_peek_frame(rx, rxn, (int)sizeof(rx), &op, &hl, &pl);
+			if (fr < 0) NT_FAIL("BAD FRAME FROM SERVER");
+			if (fr == 0) break;
+			if (op == 2 || op == 1) {
+				if (g_nt.gen == gen) nt_push_in(rx + hl, pl);
+			} else if (op == 8) {
+				NT_FAIL("SERVER CLOSED THE CONNECTION");
+			} else if (op == 9) {                           /* ping -> pong */
+				int n = pl > 120 ? 120 : pl;
+				int fl = ws_make_frame(txb, rx + hl, n, 10);
+				if (nt_ssl_write_all(&ctx, txb, fl) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
+			}
+			memmove(rx, rx + hl + pl, (size_t)(rxn - hl - pl));
+			rxn -= hl + pl;
+		}
+		if (!NT_LIVE()) break;
+
+		/* answer: one-shot events first, then the newest pose */
+		for (int guard = 0; guard < 8; guard++) {
+			u8 msg[NT_OUT_MAX];
+			int n = 0;
+			LightLock_Lock(&g_nt.lock);
+			if (g_nt.outHead != g_nt.outTail) {
+				NetOutMsg *m = &g_nt.outq[g_nt.outTail];
+				n = m->len;
+				memcpy(msg, m->d, (size_t)n);
+				g_nt.outTail = (g_nt.outTail + 1) % NT_OUT_N;
+			} else if (g_nt.poseFresh) {
+				n = g_nt.poseLen;
+				memcpy(msg, g_nt.pose, (size_t)n);
+				g_nt.poseFresh = false;
+			}
+			LightLock_Unlock(&g_nt.lock);
+			if (n <= 0) break;
+			int fl = ws_make_frame(txb, msg, n, 2);
+			if (nt_ssl_write_all(&ctx, txb, fl) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
+		}
+
+		/* wait for the server's next message */
+		if (rxn >= (int)sizeof(rx)) NT_FAIL("SERVER SENT TOO MUCH");
+		ret = (int)sslcRead(&ctx, rx + rxn, sizeof(rx) - (size_t)rxn, false);
+		if (ret <= 0) NT_FAIL("CONNECTION LOST (%08X)", (unsigned)ret);
+		rxn += ret;
+		g_nt.lastRx = (u32)osGetTime();
+	}
+
+done:
+	if (haveCtx) sslcDestroyContext(&ctx);
+	if (res) freeaddrinfo(res);
+	if (fd >= 0) close(fd);
+	if (g_nt.gen == gen) {
+		if (g_nt.stop) g_nt.state = NETS_OFF;
+		else if (g_nt.state != NETS_ERROR) nt_set(NETS_ERROR, "DISCONNECTED");
+	}
+	g_nt.threads--;
+}
+#endif /* HAVE_SSLC */
+
+static bool nt_start(const char *host, char *why, size_t whyN)
+{
+#ifndef HAVE_SSLC
+	(void)host;
+	snprintf(why, whyN, "THIS BUILD HAS NO ONLINE SUPPORT");
+	return false;
+#else
+	if (!g_nt.lockInit) { LightLock_Init(&g_nt.lock); g_nt.lockInit = true; }
+	if (!g_nt.socUp) {
+		g_nt.socBuf = (u32 *)memalign(0x1000, 0x30000);
+		if (!g_nt.socBuf || R_FAILED(socInit(g_nt.socBuf, 0x30000))) {
+			free(g_nt.socBuf);
+			g_nt.socBuf = NULL;
+			snprintf(why, whyN, "NETWORK SERVICE FAILED TO START");
+			return false;
+		}
+		g_nt.socUp = true;
+	}
+	if (!g_nt.sslUp) {
+		Result sr = sslcInit(0);
+		if (R_FAILED(sr)) {
+			snprintf(why, whyN, "SECURE LINK SERVICE FAILED (%08X)", (unsigned)sr);
+			return false;
+		}
+		g_nt.sslUp = true;
+	}
+	LightLock_Lock(&g_nt.lock);
+	g_nt.gen++;                                   /* an older thread (if any) is ignored from now on and quits by itself */
+	g_nt.inHead = g_nt.inTail = g_nt.outHead = g_nt.outTail = 0;
+	g_nt.poseFresh = false;
+	snprintf(g_nt.host, sizeof(g_nt.host), "%s", host);
+	snprintf(g_nt.status, sizeof(g_nt.status), "STARTING...");
+	g_nt.state = NETS_CONNECTING;
+	g_nt.stop = 0;
+	g_nt.lastRx = (u32)osGetTime();
+	g_nt.startMs = g_nt.lastRx;
+	g_nt.threads++;
+	int gen = g_nt.gen;
+	LightLock_Unlock(&g_nt.lock);
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	prio = (prio > 0x19) ? prio - 1 : prio;
+	Thread t = threadCreate(nt_thread, (void *)(intptr_t)gen, 128 * 1024, prio, -2, true);
+	if (!t) {
+		g_nt.threads--;
+		g_nt.state = NETS_OFF;
+		snprintf(why, whyN, "COULD NOT START THE NETWORK THREAD");
+		return false;
+	}
+	return true;
+#endif
+}
+
+static void nt_stop(void)
+{
+	g_nt.gen++;                                   /* the thread (it may be waiting for the server) lets go by itself */
+	if (g_nt.state != NETS_ERROR) g_nt.state = NETS_OFF;
+}
+
+/* called every frame while playing online: has the server gone quiet? */
+static void nt_watchdog(void)
+{
+	if (!g_nt.lockInit) return;
+	u32 now = (u32)osGetTime();
+	if (g_nt.state == NETS_ONLINE && now - g_nt.lastRx > 10000u) {
+		g_nt.gen++;                               /* the stuck thread is ignored from now on */
+		nt_set(NETS_ERROR, "SERVER STOPPED ANSWERING");
+	} else if (g_nt.state == NETS_CONNECTING && now - g_nt.startMs > 25000u) {
+		g_nt.gen++;
+		nt_set(NETS_ERROR, "TIMED OUT - NO ANSWER FROM THE SERVER");
+	}
+}
+
+static void nt_shutdown(void)                  /* at exit */
+{
+	g_nt.stop = 1;
+	g_nt.gen++;
+	for (int i = 0; i < 150 && g_nt.threads > 0; i++) svcSleepThread(10000000LL);   /* wait up to 1.5 s */
+	if (g_nt.threads <= 0) {
+#ifdef HAVE_SSLC
+		if (g_nt.sslUp) { sslcExit(); g_nt.sslUp = false; }
+#endif
+		if (g_nt.socUp) { socExit(); free(g_nt.socBuf); g_nt.socUp = false; }
+	}
+}
+
+static void net_send_rip(int slot);            /* defined with the game sync code below */
+static void net_send_throw(int slot, V3 v);
 
 /* ---------------------------------------------------------------------------
  *  Procedural textures (RGBA8, Morton-swizzled).  Sizes are 64x64 or smaller.
@@ -1471,7 +1906,7 @@ static V3 shoulder_pos(const Actor *a, int h)
 
 typedef struct { V3 p, v; float r, life, ang, spin; int skin, shape; bool on; } Gib;
 
-enum { PH_INTERMISSION, PH_RUNNING, PH_END };
+enum { PH_INTERMISSION, PH_RUNNING, PH_END, PH_WAIT };   /* PH_WAIT: online lobby, waiting for 2+ players */
 static Gib   g_gib[MAX_GIBS];
 
 /* The two halves of a body that was torn apart: they stay in the monster's hands for a moment, then drop and tumble. */
@@ -1489,6 +1924,7 @@ static float g_phaseT = 0.0f, g_deadT = 0.0f;
 static int   g_wins = 0, g_losses = 0, g_spawnNode = 0;
 static int   g_catcher = -1;               /* who tore the player apart */
 static int   g_dbgUnstick = 0;
+static bool  g_partRound = true;           /* online: were you alive when this round began? */
 
 static float frand01(void) { return (float)(rand() & 0x7fff) / 32767.0f; }
 
@@ -1625,7 +2061,7 @@ static void release_hand(Actor *m, int h)
 			v->fly = THROW_FLY_T;
 			v->stun = 0.0f;
 			g_shake = fmaxf(g_shake, 0.35f);
-			if (m == &g_act[0]) set_msg("THROW!", 45);
+			if (m == &g_act[0]) { set_msg("THROW!", 45); if (g_online) net_send_throw(vi, tv); }
 		} else {
 			v->stun = 0.5f;
 		}
@@ -1935,6 +2371,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 			if (prog >= 1.0f) {
 				V3 away = v3norm(v3sub(v->pos, a->pos));
 				rip_actor(vi, e, away);
+				if (g_online && e == 0) net_send_rip(vi);
 				a->stun = 0.8f;
 			}
 		} else {
@@ -2367,6 +2804,7 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 static void start_round(void)
 {
 	g_round++;
+	g_partRound = true;
 	g_quality = 0; g_slowFrames = 0;               /* start every round at full detail; it drops again if the game struggles */
 	g_monster = rand() % NUM_ACTORS;
 	memset(g_gib, 0, sizeof(g_gib));
@@ -2413,7 +2851,8 @@ static void end_round(bool monsterWon)
 {
 	g_phase = PH_END;
 	g_phaseT = ROUND_END_T;
-	bool youWin = (g_monster == 0) ? monsterWon : (g_act[0].alive && !monsterWon);
+	if (g_online && !g_partRound) { set_msg("ROUND OVER", 300); return; }     /* you only watched this one */
+	bool youWin = g_act[0].monster ? monsterWon : (g_act[0].alive && !monsterWon);
 	if (youWin) g_wins++; else g_losses++;
 	set_msg(youWin ? "YOU WIN THE ROUND!" : "YOU LOSE THE ROUND", 300);
 }
@@ -2424,7 +2863,7 @@ static void round_update(void)
 		g_phaseT -= DT;
 		if (g_phaseT <= 0.0f) {
 			g_phase = PH_RUNNING; g_phaseT = ROUND_T;
-			set_msg(g_monster == 0 ? "GO! CATCH THEM ALL" : "GO! RUN!", 120);
+			set_msg(g_act[0].monster ? "GO! CATCH THEM ALL" : "GO! RUN!", 120);
 		}
 	} else if (g_phase == PH_RUNNING) {
 		g_phaseT -= DT;
@@ -2440,6 +2879,433 @@ static void round_update(void)
 	}
 }
 
+/* ---------------------------------------------------------------------------
+ *  ONLINE, part 2: keeping the game in step with the server.
+ *
+ *  Everybody simulates THEIR OWN body (so your movement feels exactly like offline) and sends
+ *  its pose 15 times a second.  The server relays the poses, runs the round clock and picks the
+ *  monster.  The monster is the referee for holding: it says who it holds (inside its pose),
+ *  announces throws and rips as small events, and the victim's game follows the monster's hands.
+ *
+ *  Messages are tiny binary packets (see server/worker.js for the same layout).
+ *    me -> server : 'P' + pose(36) | 'R' victim | 'H' victim vx vy vz | 'p' seq
+ *    server -> me : 'W' id | 'T' snapshot | 'R' victim by | 'H' victim vx vy vz | 'p' seq | 'F' (full)
+ * ------------------------------------------------------------------------- */
+#define POSE_LEN 36
+
+typedef struct {
+	bool  used;                 /* a real player sits in this slot                */
+	int   id;                   /* its id on the server                           */
+	bool  have, fresh;          /* got a pose yet / next pose must snap           */
+	V3    pos, vel, off[2];     /* latest received (off = hand offset from body)  */
+	V3    curOff[2];            /* smoothed hand offsets                          */
+	float yaw, pitch, tRecv;
+	int   holdsMe;              /* bit0 / bit1: its left / right hand holds ME    */
+} NetRemote;
+
+static NetRemote g_nr[NUM_ACTORS];          /* index = local actor slot (0 = you, unused) */
+static struct {
+	int   myId;                 /* -1 until the server says hello                 */
+	bool  welcomed, gotSnap, full;
+	int   round;
+	float holdGrace;            /* ignore "you are held" for a moment after a throw */
+	float sendT, pingT;
+	int   ping;                 /* ms                                             */
+	u64   pingSentAt;
+	u16   pingSeq;
+	int   nPlayers;
+} g_net;
+
+static void put_i16(u8 *p, float v, float scale)
+{
+	int i = (int)lrintf(clampf(v * scale, -32767.0f, 32767.0f));
+	p[0] = (u8)(i & 255);
+	p[1] = (u8)((i >> 8) & 255);
+}
+static float get_i16(const u8 *p, float scale)
+{
+	return (float)(s16)(u16)(p[0] | (p[1] << 8)) / scale;
+}
+
+static void net_reset(void)
+{
+	memset(g_nr, 0, sizeof(g_nr));
+	memset(&g_net, 0, sizeof(g_net));
+	g_net.myId = -1;
+	g_net.round = -1;
+}
+
+static int net_slot_of(int id)            /* server id -> local actor slot, or -1 */
+{
+	if (id < 0 || id >= NUM_ACTORS || g_net.myId < 0) return -1;
+	if (id == g_net.myId) return 0;
+	for (int s = 1; s < NUM_ACTORS; s++)
+		if (g_nr[s].used && g_nr[s].id == id) return s;
+	return -1;
+}
+static int net_id_of_slot(int s)          /* local actor slot -> server id, or 255 */
+{
+	if (s == 0) return g_net.myId >= 0 ? g_net.myId : 255;
+	if (s > 0 && s < NUM_ACTORS && g_nr[s].used) return g_nr[s].id;
+	return 255;
+}
+
+/* "BOT 3" offline, "PLAYER 3" online */
+static void who_name(int slot, char *out, size_t n)
+{
+	if (g_online) snprintf(out, n, "PLAYER %d", net_id_of_slot(slot) + 1);
+	else          snprintf(out, n, "BOT %d", slot);
+}
+
+static void net_add_remote(int id)
+{
+	for (int s = 1; s < NUM_ACTORS; s++) {
+		if (g_nr[s].used) continue;
+		memset(&g_nr[s], 0, sizeof(g_nr[s]));
+		g_nr[s].used = true;
+		g_nr[s].id = id;
+		g_nr[s].fresh = true;
+		Actor *a = &g_act[s];
+		memset(a, 0, sizeof(*a));
+		a->alive = true;
+		a->skin = (g_set.furSkin + s) % 6;
+		a->target = -1;
+		place_actor(s, node_id(0, 5, 5));
+		a->reach = ARM_REACH;
+		a->aspeed = 1.0f;
+		return;
+	}
+}
+
+static void net_drop_remote(int s)
+{
+	g_nr[s].used = false;
+	g_act[s].alive = false;
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		if (g_act[e].holder == s) { g_act[e].holder = -1; g_act[e].tear = 0.0f; }
+		for (int h = 0; h < 2; h++)
+			if (g_act[e].hand[h].held == s) g_act[e].hand[h].held = -1;
+	}
+}
+
+/* every runner starts somewhere different (same answer on every 3DS, so nobody needs to agree) */
+static int net_spawn_node(int seed, int id)
+{
+	static int dm[NNODE];
+	int center = node_id(0, 5, 5);
+	bfs(center, dm);
+	u32 s = (u32)seed * 2654435761u + (u32)(id + 1) * 40503u + 12345u;
+	for (int t = 0; t < 400; t++) {
+		s = s * 1664525u + 1013904223u;
+		int c = (int)((s >> 8) % (u32)NNODE);
+		if (g_nodeReach[c] && !g_nodeRamp[c] && dm[c] >= 6) return c;
+	}
+	return center;
+}
+
+/* a new round (or first look at the lobby): reset everybody */
+static void net_begin_round(int round, int monId, int seed, int aliveM)
+{
+	g_round = round;
+	g_quality = 0; g_slowFrames = 0;
+	memset(g_gib, 0, sizeof(g_gib));
+	memset(g_half, 0, sizeof(g_half));
+	g_deadT = 0.0f; g_hurt = 0.0f; g_catcher = -1;
+	g_monster = (monId == 255) ? -1 : net_slot_of(monId);
+	int center = node_id(0, 5, 5);
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		bool here = (e == 0) || g_nr[e].used;
+		Actor *a = &g_act[e];
+		float ky = a->yaw, kp = a->pitch;
+		int keepSkin = a->skin;
+		memset(a, 0, sizeof(*a));
+		if (!here) continue;
+		int id = net_id_of_slot(e);
+		a->alive = (id < 8) && (((aliveM >> id) & 1) != 0);
+		a->monster = (monId != 255 && id == monId);
+		a->skin = (e == 0) ? g_set.furSkin : keepSkin % 6;
+		a->yaw = (e == 0) ? ky : 0.0f;
+		a->pitch = (e == 0) ? kp : 0.0f;
+		a->target = -1;
+		int node = center;
+		if (e == 0 && !a->monster) node = net_spawn_node(seed, id);
+		place_actor(e, node);
+		a->reach = ARM_REACH;
+		a->aspeed = 1.0f;
+		if (e == 0) g_spawnNode = node;
+		else { g_nr[e].fresh = true; g_nr[e].have = false; g_nr[e].holdsMe = 0; }
+	}
+	g_partRound = g_act[0].alive;
+}
+
+/* a pose from another player */
+static void net_apply_pose(int s, const u8 *p)
+{
+	Actor *a = &g_act[s];
+	NetRemote *r = &g_nr[s];
+	a->skin = p[1] % 6;
+	a->reach = fmaxf(0.5f, (float)p[2] * 0.01f);
+	a->hand[0].grabbed = (p[0] & 1) != 0;
+	a->hand[1].grabbed = (p[0] & 2) != 0;
+	int hl = p[3], hr = p[4];
+	float tear = (float)p[5] / 255.0f, stretch = fmaxf(1.0f, (float)p[6] / 50.0f);
+	r->pos = v3(get_i16(p + 8, 100.0f), get_i16(p + 10, 100.0f), get_i16(p + 12, 100.0f));
+	r->vel = v3(get_i16(p + 14, 100.0f), get_i16(p + 16, 100.0f), get_i16(p + 18, 100.0f));
+	r->yaw = get_i16(p + 20, 10000.0f);
+	r->pitch = get_i16(p + 22, 10000.0f);
+	for (int h = 0; h < 2; h++)
+		r->off[h] = v3(get_i16(p + 24 + h * 6, 100.0f), get_i16(p + 26 + h * 6, 100.0f), get_i16(p + 28 + h * 6, 100.0f));
+	r->tRecv = g_time;
+	r->have = true;
+
+	/* who is this player holding?  (only a monster ever holds anybody) */
+	a->hand[0].held = (hl != 255) ? net_slot_of(hl) : -1;
+	a->hand[1].held = (hr != 255) ? net_slot_of(hr) : -1;
+	for (int v = 0; v < NUM_ACTORS; v++) {
+		if (v == s || (v != 0 && !g_nr[v].used)) continue;
+		Actor *va = &g_act[v];
+		int vid = net_id_of_slot(v);
+		bool l = (hl == vid), rr = (hr == vid);
+		if (l || rr) {
+			if (v == 0 && g_net.holdGrace > 0.0f) continue;       /* just thrown: ignore the old "held" state */
+			va->holder = s;
+			if (l && rr) { va->tear = tear; va->stretch = stretch; } else va->tear = 0.0f;
+			if (v == 0) r->holdsMe = (l ? 1 : 0) | (rr ? 2 : 0);
+		} else if (va->holder == s) {
+			va->holder = -1;
+			va->tear = 0.0f;
+			if (v == 0) r->holdsMe = 0;
+		}
+	}
+}
+
+/* every 1/60 s: glide a remote player toward what the network last told us */
+static void net_remote_step(int e)
+{
+	Actor *a = &g_act[e];
+	NetRemote *r = &g_nr[e];
+	if (!r->used || !a->alive || !r->have) return;
+	if (a->holder < 0 && a->stretch != 1.0f) a->stretch += (1.0f - a->stretch) * 0.25f;
+	float age = clampf(g_time - r->tRecv, 0.0f, 0.15f);
+	V3 tgt = v3add(r->pos, v3mul(r->vel, age));
+	if (r->fresh || v3len(v3sub(tgt, a->pos)) > 3.0f) {
+		a->pos = tgt;
+		a->yaw = r->yaw; a->pitch = r->pitch;
+		for (int h = 0; h < 2; h++) r->curOff[h] = r->off[h];
+		r->fresh = false;
+	} else {
+		if (a->holder != 0) a->pos = v3add(a->pos, v3mul(v3sub(tgt, a->pos), 0.30f));   /* held by YOU: your own game moves them */
+		a->yaw = wrap_pi(a->yaw + wrap_pi(r->yaw - a->yaw) * 0.35f);
+		a->pitch += (r->pitch - a->pitch) * 0.35f;
+		for (int h = 0; h < 2; h++) r->curOff[h] = v3add(r->curOff[h], v3mul(v3sub(r->off[h], r->curOff[h]), 0.40f));
+	}
+	a->vel = r->vel;
+	for (int h = 0; h < 2; h++) a->hand[h].H = v3add(a->pos, r->curOff[h]);
+	for (int h = 0; h < 2; h++) a->hand[h].elbow = arm_elbow(a, h, shoulder_pos(a, h), a->hand[h].H);
+}
+
+/* you are held by another player's monster: follow its hands (what the monster's own game does to its victims) */
+static void net_follow_holder(void)
+{
+	Actor *me = &g_act[0];
+	if (!me->alive || me->holder <= 0) return;
+	const Actor *m = &g_act[me->holder];
+	int mask = g_nr[me->holder].holdsMe;
+	if (!mask) return;
+	V3 target = (mask == 3) ? v3mul(v3add(m->hand[0].H, m->hand[1].H), 0.5f) : m->hand[mask == 1 ? 0 : 1].H;
+	target = v3add(target, yaw_rot(v3(0, 0, -0.30f), m->yaw));
+	me->pos = v3add(me->pos, v3mul(v3sub(target, me->pos), 0.5f));
+	resolve_sphere(&me->pos, BODY_R, NULL);
+	me->vel = v3(0, 0, 0);
+}
+
+static void net_send_rip(int slot)
+{
+	u8 m[2] = { 'R', (u8)net_id_of_slot(slot) };
+	nt_send_event(m, 2);
+}
+
+static void net_send_throw(int slot, V3 v)
+{
+	u8 m[8];
+	m[0] = 'H';
+	m[1] = (u8)net_id_of_slot(slot);
+	put_i16(m + 2, v.x, 100.0f);
+	put_i16(m + 4, v.y, 100.0f);
+	put_i16(m + 6, v.z, 100.0f);
+	nt_send_event(m, 8);
+}
+
+static void net_send_my_pose(void)
+{
+	u8 m[1 + POSE_LEN];
+	memset(m, 0, sizeof(m));
+	m[0] = 'P';
+	u8 *p = m + 1;
+	const Actor *a = &g_act[0];
+	p[0] = (u8)((a->hand[0].grabbed ? 1 : 0) | (a->hand[1].grabbed ? 2 : 0));
+	p[1] = (u8)(a->skin % 6);
+	p[2] = (u8)clampf(ARM_REACH * st_reach() * 100.0f + 0.5f, 0.0f, 255.0f);
+	int hid[2] = { 255, 255 };
+	for (int h = 0; h < 2; h++)
+		if (a->hand[h].held >= 0) hid[h] = net_id_of_slot(a->hand[h].held);
+	p[3] = (u8)hid[0];
+	p[4] = (u8)hid[1];
+	p[5] = 0; p[6] = 50;
+	if (hid[0] != 255 && hid[0] == hid[1]) {                  /* both hands on one victim: share the stretch + tear */
+		const Actor *v = &g_act[a->hand[0].held];
+		p[5] = (u8)clampf(v->tear * 255.0f + 0.5f, 0.0f, 255.0f);
+		p[6] = (u8)clampf(v->stretch * 50.0f + 0.5f, 50.0f, 255.0f);
+	}
+	put_i16(p + 8, a->pos.x, 100.0f);  put_i16(p + 10, a->pos.y, 100.0f); put_i16(p + 12, a->pos.z, 100.0f);
+	put_i16(p + 14, a->vel.x, 100.0f); put_i16(p + 16, a->vel.y, 100.0f); put_i16(p + 18, a->vel.z, 100.0f);
+	put_i16(p + 20, a->yaw, 10000.0f);
+	put_i16(p + 22, a->pitch, 10000.0f);
+	for (int h = 0; h < 2; h++) {
+		V3 o = v3sub(a->hand[h].H, a->pos);
+		put_i16(p + 24 + h * 6, o.x, 100.0f); put_i16(p + 26 + h * 6, o.y, 100.0f); put_i16(p + 28 + h * 6, o.z, 100.0f);
+	}
+	nt_send_pose(m, (int)sizeof(m));
+}
+
+/* the server's world snapshot: players present, round clock, who is the monster, who is alive, poses */
+static void net_on_snapshot(const u8 *m, int len)
+{
+	if (len < 12 || g_net.myId < 0 || g_net.myId >= NUM_ACTORS) return;
+	int phase = m[1] & 3;
+	int round = m[2] | (m[3] << 8);
+	int monId = m[4];
+	bool monWon = (m[5] & 1) != 0;
+	float left = (float)(m[6] | (m[7] << 8)) * 0.1f;
+	int presentM = m[8], aliveM = m[9], seed = m[10], cnt = m[11];
+	bool first = !g_net.gotSnap;
+
+	/* who is here */
+	g_net.nPlayers = 0;
+	for (int id = 0; id < NUM_ACTORS; id++) {
+		bool here = ((presentM >> id) & 1) != 0;
+		if (here) g_net.nPlayers++;
+		if (id == g_net.myId) continue;
+		int slot = net_slot_of(id);
+		if (here && slot < 0) net_add_remote(id);
+		else if (!here && slot >= 0) net_drop_remote(slot);
+	}
+
+	/* new round, or the round was called off and we are back in the lobby */
+	if (first || round != g_net.round || (phase == 0 && g_phase != PH_WAIT)) {
+		g_net.round = round;
+		net_begin_round(round, monId, seed, aliveM);
+	}
+	g_net.gotSnap = true;
+
+	/* the round clock */
+	static const int k_phaseMap[4] = { PH_WAIT, PH_INTERMISSION, PH_RUNNING, PH_END };
+	int np = k_phaseMap[phase];
+	if (np != g_phase) {
+		if (np == PH_END) end_round(monWon);
+		else {
+			g_phase = np;
+			if (np == PH_RUNNING && g_act[0].alive) set_msg(g_act[0].monster ? "GO! CATCH THEM ALL" : "GO! RUN!", 120);
+		}
+	}
+	if (g_phase == np) g_phaseT = left;
+
+	/* the dead stay dead until the next round */
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		int id = net_id_of_slot(e);
+		if (id >= 8 || (e > 0 && !g_nr[e].used)) continue;
+		if (!((aliveM >> id) & 1) && g_act[e].alive) g_act[e].alive = false;
+	}
+
+	/* everybody's pose */
+	int off = 12;
+	for (int i = 0; i < cnt; i++) {
+		if (off + 1 + POSE_LEN > len) break;
+		int slot = net_slot_of(m[off]);
+		if (slot > 0) net_apply_pose(slot, m + off + 1);
+		off += 1 + POSE_LEN;
+	}
+
+	if (g_scene == SC_CONNECT) { g_scene = SC_GAME; g_menuNote[0] = 0; }
+}
+
+/* one message from the server */
+static void net_handle(const u8 *m, int len)
+{
+	if (len < 1) return;
+	switch (m[0]) {
+	case 'W':                                          /* welcome: here is your id */
+		if (len >= 3 && m[1] < NUM_ACTORS) { g_net.myId = m[1]; g_net.welcomed = true; g_online = true; }
+		break;
+	case 'F':
+		g_net.full = true;
+		break;
+	case 'T':
+		if (g_net.welcomed) net_on_snapshot(m, len);
+		break;
+	case 'R':                                          /* somebody was torn apart */
+		if (len >= 3 && g_net.gotSnap) {
+			int vs = net_slot_of(m[1]), bs = net_slot_of(m[2]);
+			if (vs >= 0 && bs >= 0 && g_act[vs].alive) {
+				V3 away = v3norm(v3sub(g_act[vs].pos, g_act[bs].pos));
+				rip_actor(vs, bs, away);
+			}
+		}
+		break;
+	case 'H':                                          /* the monster threw somebody */
+		if (len >= 8 && g_net.gotSnap && m[1] == g_net.myId && g_act[0].alive) {
+			Actor *me = &g_act[0];
+			me->holder = -1;
+			me->tear = 0.0f;
+			me->vel = v3(get_i16(m + 2, 100.0f), get_i16(m + 4, 100.0f), get_i16(m + 6, 100.0f));
+			me->fly = THROW_FLY_T;
+			me->stun = 0.0f;
+			g_net.holdGrace = 0.5f;
+			for (int s = 1; s < NUM_ACTORS; s++) g_nr[s].holdsMe = 0;
+			g_shake = fmaxf(g_shake, 0.35f);
+			set_msg("YOU WERE THROWN!", 45);
+		}
+		break;
+	case 'p':
+		if (len >= 3 && (u16)(m[1] | (m[2] << 8)) == g_net.pingSeq) {
+			g_net.ping = (int)(osGetTime() - g_net.pingSentAt);
+			if (g_net.ping < 0) g_net.ping = 0;
+		}
+		break;
+	default: break;
+	}
+}
+
+static void net_pump(void)
+{
+	NetMsg m;
+	for (int guard = 0; guard < 60 && nt_pop(&m); guard++) net_handle(m.d, m.len);
+}
+
+/* once per rendered frame while online: send our pose 15x/s and a ping every second */
+static void net_frame(float dt)
+{
+	if (g_nt.state != NETS_ONLINE || g_net.myId < 0 || !g_net.gotSnap) return;
+	if (g_net.holdGrace > 0.0f) g_net.holdGrace -= dt;
+	g_net.sendT -= dt;
+	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); }
+	g_net.pingT -= dt;
+	if (g_net.pingT <= 0.0f) {
+		g_net.pingT = 1.0f;
+		g_net.pingSeq++;
+		g_net.pingSentAt = osGetTime();
+		u8 m[3] = { 'p', (u8)(g_net.pingSeq & 255), (u8)(g_net.pingSeq >> 8) };
+		nt_send_event(m, 3);
+	}
+}
+
+/* the round clock while online: the server decides, we only count down between snapshots */
+static void net_round_tick(void)
+{
+	if (g_phase != PH_WAIT && g_phaseT > 0.0f) g_phaseT -= DT;
+	if (g_phase == PH_RUNNING && !g_act[0].alive) g_deadT += DT;
+}
+
 /* One fixed 1/60 s world step: player input in, everything else follows. */
 static void update_game(const GameInput *in, float dyaw, float dpitch)
 {
@@ -2450,12 +3316,14 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		GameInput gi;
 		float dy = 0.0f, dp = 0.0f;
 		if (e == 0) { gi = *in; dy = dyaw; dp = dpitch; }
+		else if (g_online) { net_remote_step(e); continue; }          /* other players: follow the network */
 		else        { bot_think(e, &gi, &dy); }
 		actor_step(e, &gi, dy, dp);
 	}
+	if (g_online) net_follow_holder();                                  /* held by another player's monster */
 	gibs_update();
 	halves_update();
-	round_update();
+	if (g_online) net_round_tick(); else round_update();
 	if (g_act[0].alive && g_act[0].holder >= 0) {        /* you are being held */
 		g_hurt = fmaxf(g_hurt, g_act[0].tear);
 		g_shake = fmaxf(g_shake, 0.1f + 0.4f * g_act[0].tear);
@@ -2735,11 +3603,12 @@ static void hud_build(void)
 	if (secs < 0) secs = 0;
 	char buf[64];
 
-	if (dead) vb_rect(b, 0, 0, 400, 240, (Col){ 0.30f, 0.0f, 0.0f, 0.38f });
+	const bool watching = dead && g_online && g_catcher < 0;      /* online: you joined during a round and just watch */
+	if (dead && !watching) vb_rect(b, 0, 0, 400, 240, (Col){ 0.30f, 0.0f, 0.0f, 0.38f });
 
 	/* top bar: role, timer, runners */
-	const char *role = dead ? "SPECTATING" : (g_monster == 0 ? "YOU: MONSTER" : "YOU: RUNNER");
-	vb_text_sh(b, 8, 8, 2, role, dead ? C_GREY : (g_monster == 0 ? C_RED : C_GREEN));
+	const char *role = dead ? "SPECTATING" : (g_phase == PH_WAIT ? "LOBBY" : (me->monster ? "YOU: MONSTER" : "YOU: RUNNER"));
+	vb_text_sh(b, 8, 8, 2, role, dead ? C_GREY : (g_phase == PH_WAIT ? C_CREAM : (me->monster ? C_RED : C_GREEN)));
 	if (g_phase == PH_RUNNING) {
 		snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
 		vb_text_c(b, 200, 6, 3, buf, secs <= 10 ? C_RED : C_WHITE, true);
@@ -2756,20 +3625,43 @@ static void hud_build(void)
 		vb_text_c(b, 200, 52, 3, "INTERMISSION", C_YELLOW, true);
 		snprintf(buf, sizeof(buf), "%d", secs);
 		vb_text_c(b, 200, 88, 8, buf, secs <= 3 ? C_RED : C_WHITE, true);
-		if (g_monster == 0) snprintf(buf, sizeof(buf), "YOU ARE THE MONSTER");
-		else                snprintf(buf, sizeof(buf), "BOT %d IS THE MONSTER - RUN!", g_monster);
-		vb_text_c(b, 200, 164, 2, buf, g_monster == 0 ? C_RED : C_CREAM, true);
+		if (me->monster) snprintf(buf, sizeof(buf), "YOU ARE THE MONSTER");
+		else if (g_monster >= 0) {
+			char nm[24];
+			who_name(g_monster, nm, sizeof(nm));
+			snprintf(buf, sizeof(buf), "%s IS THE MONSTER - RUN!", nm);
+		} else buf[0] = 0;
+		vb_text_c(b, 200, 164, 2, buf, me->monster ? C_RED : C_CREAM, true);
 		vb_text_c(b, 200, 188, 1, "THE MONSTER IS RELEASED WHEN THE TIMER HITS 0", C_GREY, true);
+	}
+
+	/* waiting for other players (online lobby) */
+	if (g_phase == PH_WAIT && !dead) {
+		vb_text_c(b, 200, 52, 3, "WAITING FOR PLAYERS", C_YELLOW, true);
+		snprintf(buf, sizeof(buf), "%d OF %d PLAYERS HERE", g_net.nPlayers, NUM_ACTORS);
+		vb_text_c(b, 200, 96, 2, buf, C_CREAM, true);
+		vb_text_c(b, 200, 124, 1, "A ROUND STARTS WHEN 2 OR MORE PLAYERS ARE ONLINE", C_GREY, true);
+		vb_text_c(b, 200, 138, 1, "YOU CAN PRACTISE MOVING AROUND UNTIL THEN", C_GREY, true);
 	}
 
 	/* you died */
 	if (dead) {
-		vb_text_c(b, 200, 60, 7, "YOU DIED", C_RED, true);
-		if (g_catcher > 0) snprintf(buf, sizeof(buf), "TORN APART BY BOT %d", g_catcher);
-		else               snprintf(buf, sizeof(buf), "YOU WERE TORN APART");
+		if (watching) {
+			vb_text_c(b, 200, 60, 5, "WATCHING", C_GREY, true);
+			snprintf(buf, sizeof(buf), "YOU JOINED DURING A ROUND");
+		} else {
+			vb_text_c(b, 200, 60, 7, "YOU DIED", C_RED, true);
+			if (g_catcher > 0) {
+				char nm[24];
+				who_name(g_catcher, nm, sizeof(nm));
+				snprintf(buf, sizeof(buf), "TORN APART BY %s", nm);
+			} else snprintf(buf, sizeof(buf), "YOU WERE TORN APART");
+		}
 		vb_text_c(b, 200, 130, 2, buf, C_CREAM, true);
-		if (g_phase == PH_RUNNING) snprintf(buf, sizeof(buf), "ROUND ENDS IN %d", (int)ceilf(fmaxf(4.0f - g_deadT, 0.0f)));
-		else                       snprintf(buf, sizeof(buf), "NEXT ROUND IN %d", secs);
+		if (g_phase == PH_RUNNING) {
+			if (g_online) snprintf(buf, sizeof(buf), "ROUND ENDS IN %d", secs);
+			else          snprintf(buf, sizeof(buf), "ROUND ENDS IN %d", (int)ceilf(fmaxf(4.0f - g_deadT, 0.0f)));
+		} else            snprintf(buf, sizeof(buf), "NEXT ROUND IN %d", secs);
 		vb_text_c(b, 200, 158, 2, buf, C_GREY, true);
 	} else if (g_phase == PH_END) {
 		if (g_msgTimer > 0) vb_text_c(b, 200, 92, 3, g_msg, C_YELLOW, true);
@@ -2796,6 +3688,10 @@ static void hud_build(void)
 		}
 	}
 
+	if (g_online) {                                              /* connection info, bottom left */
+		snprintf(buf, sizeof(buf), "ONLINE  %d PLAYERS  PING %d", g_net.nPlayers, g_net.ping);
+		vb_text_sh(b, 8, 230, 1, buf, g_net.ping > 250 ? C_YELLOW : C_GREY);
+	}
 	if (g_calMsg[0]) vb_text_c(b, 200, 224, 1, g_calMsg, C_YELLOW, true);
 	vb_flush(b, g_hudStart);
 }
@@ -2935,15 +3831,16 @@ static void ui_build(void)
 	snprintf(buf, sizeof(buf), "ROUND %d", g_round);
 	vb_text(b, 8, 4, 2, buf, C_YELLOW);
 	{
-		const char *role = !me->alive ? "OUT" : (g_monster == 0 ? "MONSTER" : "RUNNER");
-		Col rc = !me->alive ? C_GREY : (g_monster == 0 ? C_RED : C_GREEN);
+		const char *role = !me->alive ? "OUT" : (g_phase == PH_WAIT ? "LOBBY" : (me->monster ? "MONSTER" : "RUNNER"));
+		Col rc = !me->alive ? C_GREY : (g_phase == PH_WAIT ? C_CREAM : (me->monster ? C_RED : C_GREEN));
 		float w = (float)text_w(role, 1) + 10.0f;
 		vb_rect(b, 104, 5, w, 14, rc);
 		vb_text(b, 109, 9, 1, role, (Col){ 0.05f, 0.04f, 0.02f, 1.0f });
 	}
 	int secs = (int)ceilf(g_phaseT);
 	if (secs < 0) secs = 0;
-	if (g_phase == PH_INTERMISSION)  snprintf(buf, sizeof(buf), "INTERMISSION  MONSTER FREE IN %d", secs);
+	if (g_phase == PH_WAIT)          snprintf(buf, sizeof(buf), "WAITING FOR PLAYERS  (%d HERE)", g_net.nPlayers);
+	else if (g_phase == PH_INTERMISSION)  snprintf(buf, sizeof(buf), "INTERMISSION  MONSTER FREE IN %d", secs);
 	else if (g_phase == PH_RUNNING)  snprintf(buf, sizeof(buf), "TIME %d:%02d   RUNNERS LEFT %d", secs / 60, secs % 60, count_runners());
 	else                             snprintf(buf, sizeof(buf), "ROUND OVER  NEXT IN %d", secs);
 	vb_text(b, 8, 23, 1, buf, C_CREAM);
@@ -3046,6 +3943,225 @@ static void ui_build(void)
 	/* footer */
 	vb_text(b, 6, 224, 1, g_o3ds ? "OLD 3DS  HOLD X: CONTROLS  SELECT: RECENTER" : "HOLD X: CONTROLS  Y: ARM MODE  SELECT: RECENTER", C_GREY);
 	vb_text(b, 6, 232, 1, g_calMsg[0] ? g_calMsg : g_saveStatus, g_calMsg[0] ? C_YELLOW : C_GREY);
+	vb_flush(b, g_uiStart);
+}
+
+/* ---------------------------------------------------------------------------
+ *  Start menu (ONLINE / OFFLINE) and the "connecting" screen
+ * ------------------------------------------------------------------------- */
+static int   g_menuSel = 0;                  /* 0 = ONLINE, 1 = OFFLINE */
+static float g_menuT = 0.0f;
+static char  g_serverHost[96] = DEFAULT_SERVER_HOST;
+
+/* "https://Name.workers.dev/ws" -> "name.workers.dev" */
+static void server_clean(char *s)
+{
+	for (char *q = s; *q; q++) *q = (char)tolower((unsigned char)*q);
+	char *p = s;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	static const char *k_pre[4] = { "https://", "http://", "wss://", "ws://" };
+	for (int i = 0; i < 4; i++) {
+		size_t l = strlen(k_pre[i]);
+		if (strncmp(p, k_pre[i], l) == 0) { p += l; break; }
+	}
+	size_t n = 0;
+	while (p[n] && p[n] != '/' && p[n] != ' ' && p[n] != '\t' && p[n] != '\r' && p[n] != '\n' && n < 90) n++;
+	memmove(s, p, n);
+	s[n] = 0;
+}
+
+static void server_load(void)
+{
+	FILE *f = fopen(SERVER_PATH, "rb");
+	if (!f) { server_clean(g_serverHost); return; }
+	char buf[128];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	server_clean(buf);
+	if (buf[0]) snprintf(g_serverHost, sizeof(g_serverHost), "%.90s", buf);
+}
+
+static void server_save(void)
+{
+	FILE *f = fopen(SERVER_PATH, "wb");
+	if (!f) return;
+	fputs(g_serverHost, f);
+	fclose(f);
+}
+
+/* the 3DS on-screen keyboard */
+static void server_edit(void)
+{
+	static SwkbdState kb;
+	char buf[96];
+	snprintf(buf, sizeof(buf), "%s", g_serverHost);
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, 90);
+	swkbdSetHintText(&kb, "yourname.workers.dev");
+	swkbdSetInitialText(&kb, buf);
+	swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
+	SwkbdButton b = swkbdInputText(&kb, buf, sizeof(buf));
+	if (b != SWKBD_BUTTON_NONE && b != SWKBD_BUTTON_LEFT) {
+		server_clean(buf);
+		if (buf[0]) { snprintf(g_serverHost, sizeof(g_serverHost), "%.90s", buf); server_save(); }
+	}
+}
+
+static bool hit(int px, int py, int x, int y, int w, int h) { return px >= x && px < x + w && py >= y && py < y + h; }
+
+static void menu_begin_online(void)
+{
+	g_menuNote[0] = 0;
+	if (!g_serverHost[0]) {
+		server_edit();
+		if (!g_serverHost[0]) { snprintf(g_menuNote, sizeof(g_menuNote), "TYPE YOUR SERVER NAME FIRST"); return; }
+	}
+	net_reset();
+	g_online = false;
+	char why[80];
+	if (!nt_start(g_serverHost, why, sizeof(why))) { snprintf(g_menuNote, sizeof(g_menuNote), "%s", why); return; }
+	g_scene = SC_CONNECT;
+}
+
+static void return_to_menu(const char *note)
+{
+	nt_stop();
+	g_online = false;
+	memset(g_act, 0, sizeof(g_act));
+	memset(g_nr, 0, sizeof(g_nr));
+	memset(g_gib, 0, sizeof(g_gib));
+	memset(g_half, 0, sizeof(g_half));
+	g_hurt = g_slap = g_shake = 0.0f;
+	g_monster = 0;
+	g_phase = PH_INTERMISSION;
+	g_msgTimer = 0;
+	g_scene = SC_MENU;
+	snprintf(g_menuNote, sizeof(g_menuNote), "%s", note ? note : "");
+}
+
+/* while playing online: if the connection dies, go back to the menu with the reason */
+static void online_watch(void)
+{
+	if (g_online) nt_watchdog();
+	if (!g_online || g_nt.state != NETS_ERROR) return;
+	char st[80];
+	nt_get_status(st, sizeof(st));
+	return_to_menu(st);
+}
+
+static void menu_frame(u32 down)
+{
+	touchPosition tp;
+	tp.px = 0; tp.py = 0;
+	bool tap = (down & KEY_TOUCH) != 0;
+	if (tap) hidTouchRead(&tp);
+	int px = tp.px, py = tp.py;
+	g_menuT += DT;
+
+	if (g_scene == SC_MENU) {
+		bool goOnline = false, goOffline = false;
+		if (down & KEY_DUP) g_menuSel = 0;
+		if (down & KEY_DDOWN) g_menuSel = 1;
+		if (down & KEY_A) { if (g_menuSel == 0) goOnline = true; else goOffline = true; }
+		if (down & KEY_Y) server_edit();
+		if (tap) {
+			if (hit(px, py, 20, 44, 280, 52)) goOnline = true;
+			else if (hit(px, py, 20, 104, 280, 52)) goOffline = true;
+			else if (hit(px, py, 20, 166, 280, 26)) server_edit();
+		}
+		if (goOffline) {
+			g_online = false;
+			g_menuNote[0] = 0;
+			start_round();
+			g_scene = SC_GAME;
+		} else if (goOnline) {
+			menu_begin_online();
+		}
+	} else if (g_scene == SC_CONNECT) {
+		net_pump();                                       /* may switch to SC_GAME once the first snapshot arrives */
+		if (g_scene != SC_CONNECT) return;
+		nt_watchdog();                                    /* gives up after 25 s instead of waiting for ever */
+		char st[80];
+		int s = nt_get_status(st, sizeof(st));
+		bool err = (s == NETS_ERROR) || g_net.full;
+		if (!err) {
+			if ((down & KEY_B) || (tap && hit(px, py, 60, 150, 200, 44))) { nt_stop(); g_online = false; g_scene = SC_MENU; }
+		} else {
+			if (down & KEY_B) { nt_stop(); g_online = false; g_scene = SC_MENU; }
+			else if (tap && hit(px, py, 20, 150, 135, 44)) { nt_stop(); g_scene = SC_MENU; menu_begin_online(); }
+			else if (tap && hit(px, py, 165, 150, 135, 44)) { nt_stop(); g_online = false; g_scene = SC_MENU; }
+			else if ((tap && hit(px, py, 20, 202, 280, 26)) || (down & KEY_Y)) { nt_stop(); g_online = false; g_scene = SC_MENU; server_edit(); }
+		}
+	}
+}
+
+static void menu_btn(VBuf *b, float x, float y, float w, float h, const char *label, int scale, bool hot)
+{
+	vb_rect(b, x - 2, y - 2, w + 4, h + 4, hot ? C_YELLOW : C_PANEL2);
+	vb_rect(b, x, y, w, h, hot ? C_PANEL2 : C_PANEL);
+	vb_text_c(b, x + w * 0.5f, y + (h - 8.0f * (float)scale) * 0.5f, scale, label, hot ? C_YELLOW : C_CREAM, false);
+}
+
+static void menu_hud_build(void)
+{
+	VBuf *b = &g_hudB;
+	vb_init(b, g_hudStart, HUD_VERTS);
+	vb_rect(b, 0, 0, 400, 240, (Col){ 0.0f, 0.0f, 0.0f, 0.45f });
+	vb_text_c(b, 200, 24, 4, "BACKROOMS", C_YELLOW, true);
+	vb_text_c(b, 200, 62, 3, "MONSTER TAG", C_CREAM, true);
+	if (g_scene == SC_MENU) {
+		vb_text_c(b, 200, 118, 2, "PICK A MODE ON THE TOUCH SCREEN", C_WHITE, true);
+		vb_text_c(b, 200, 148, 1, "ONLINE: PLAY WITH OTHER PEOPLE (NO BOTS)", C_GREEN, true);
+		vb_text_c(b, 200, 162, 1, "OFFLINE: PLAY ALONE AGAINST 5 BOTS", C_GREEN, true);
+		vb_text_c(b, 200, 190, 1, "D-PAD UP/DOWN + A ALSO WORKS", C_GREY, true);
+		if (g_menuNote[0]) vb_text_c(b, 200, 210, 1, g_menuNote, C_YELLOW, true);
+	} else {
+		char st[80];
+		int s = nt_get_status(st, sizeof(st));
+		bool err = (s == NETS_ERROR) || g_net.full;
+		vb_text_c(b, 200, 118, 3, err ? "COULD NOT JOIN" : "CONNECTING...", err ? C_RED : C_YELLOW, true);
+		const char *msg = g_net.full ? "THE SERVER IS FULL (6 PLAYERS MAX)" : st;
+		vb_text_c(b, 200, 158, text_w(msg, 2) <= 380 ? 2 : 1, msg, C_CREAM, true);
+		vb_text_c(b, 200, 190, 1, g_serverHost, C_GREY, true);
+	}
+	vb_flush(b, g_hudStart);
+}
+
+static void menu_ui_build(void)
+{
+	VBuf *b = &g_uiB;
+	vb_init(b, g_uiStart, UI_VERTS);
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	vb_text(b, 8, 10, 2, g_scene == SC_MENU ? "PLAY" : "ONLINE", C_YELLOW);
+	char buf[128];
+	if (g_scene == SC_MENU) {
+		menu_btn(b, 20, 44, 280, 52, "ONLINE", 3, g_menuSel == 0);
+		menu_btn(b, 20, 104, 280, 52, "OFFLINE", 3, g_menuSel == 1);
+		menu_btn(b, 20, 166, 280, 26, "SET SERVER NAME", 1, false);
+		snprintf(buf, sizeof(buf), "SERVER: %s", g_serverHost[0] ? g_serverHost : "(NOT SET YET)");
+		vb_text(b, 8, 200, 1, buf, g_serverHost[0] ? C_CREAM : C_YELLOW);
+		if (g_menuNote[0]) vb_text(b, 8, 212, 1, g_menuNote, C_YELLOW);
+		vb_text(b, 8, 232, 1, "Y: SET SERVER   START: EXIT", C_GREY);
+	} else {
+		char st[80];
+		int s = nt_get_status(st, sizeof(st));
+		bool err = (s == NETS_ERROR) || g_net.full;
+		if (!err) {
+			int dots = (int)(g_menuT * 3.0f) % 4;
+			snprintf(buf, sizeof(buf), "PLEASE WAIT%.*s", dots, "...");
+			vb_text_c(b, 160, 70, 2, buf, C_CREAM, false);
+			vb_text_c(b, 160, 100, 1, st, C_GREY, false);
+			menu_btn(b, 60, 150, 200, 44, "CANCEL", 2, false);
+			vb_text(b, 8, 232, 1, "B: CANCEL", C_GREY);
+		} else {
+			menu_btn(b, 20, 150, 135, 44, "TRY AGAIN", 2, true);
+			menu_btn(b, 165, 150, 135, 44, "BACK", 2, false);
+			menu_btn(b, 20, 202, 280, 26, "CHANGE SERVER NAME", 1, false);
+			vb_text_c(b, 160, 70, 2, "NO CONNECTION", C_RED, false);
+			vb_text_c(b, 160, 100, 1, "SEE THE MESSAGE ON THE TOP SCREEN", C_GREY, false);
+		}
+	}
 	vb_flush(b, g_uiStart);
 }
 
@@ -3569,6 +4685,14 @@ static void draw_gib(const M4 *vp, const Gib *g)
 	}
 }
 
+/* the start menu looks around the ground floor */
+static void menu_camera(void)
+{
+	g_camEye = v3(cell_x(5.0f), 1.5f, cell_z(5.0f));
+	g_camYaw = g_menuT * 0.20f;
+	g_camPitch = 0.04f;
+}
+
 /* your camera, or (after you were ripped apart) a chase view of the monster */
 static void update_camera(void)
 {
@@ -3581,7 +4705,7 @@ static void update_camera(void)
 		return;
 	}
 	int tgt = -1;
-	if (g_monster != 0 && g_act[g_monster].alive) tgt = g_monster;
+	if (g_monster > 0 && g_act[g_monster].alive) tgt = g_monster;
 	else for (int i = 1; i < NUM_ACTORS; i++) if (g_act[i].alive) { tgt = i; break; }
 	V3 tp = (tgt >= 0) ? g_act[tgt].pos : me->pos;
 	float tyaw = (tgt >= 0) ? g_act[tgt].yaw : me->yaw;
@@ -3634,7 +4758,7 @@ static void render_scene(void)
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	draw_vignette(g_slap * 0.85f, 1.0f, 0.93f, 0.85f, g_fovCur);                       /* hard slap       */
 	draw_vignette(g_hurt * 0.95f, 0.80f, 0.02f, 0.02f, g_fovCur);                      /* torn apart      */
-	if (g_monster == 0 && g_act[0].alive)                                              /* you are monster */
+	if (g_act[0].monster && g_act[0].alive)                                              /* you are monster */
 		draw_vignette(0.22f + 0.08f * sinf(g_time * 3.0f), 0.75f, 0.08f, 0.05f, g_fovCur);
 
 	/* flat text HUD on the screen plane */
@@ -3740,7 +4864,9 @@ int main(int argc, char **argv)
 		load_game();
 		apply_console_mode();
 		srand((unsigned)osGetTime());
-		start_round();
+		server_load();                             /* remembered server name (online) */
+		net_reset();
+		g_scene = SC_MENU;                         /* the game itself starts from the ONLINE / OFFLINE menu */
 	} else {
 		consoleInit(GFX_BOTTOM, NULL);
 		printf("Init failed (texture/vertex memory).\nPress START to exit.\n");
@@ -3769,31 +4895,36 @@ int main(int argc, char **argv)
 		if (down & KEY_START) break;
 		if (!ok) { gspWaitForVBlank(); continue; }
 
-		GameInput in;
-		float dpadYaw, dpadPitch;
-		read_input(&in, &dpadYaw, &dpadPitch, down, held);
-
-		/* look: gyro + D-Pad */
+		/* look: gyro + D-Pad (the gyro keeps running in the menus so it is warmed up when the game starts) */
 		angularRate gr;
 		hidGyroRead(&gr);
 		float raw[3] = { (float)gr.x, (float)gr.y, (float)gr.z };
 		float dyaw, dpitch;
 		process_gyro(raw, &dyaw, &dpitch);
 
-		for (int st = 0; st < steps; st++)         /* snap-turns only happen once, smooth turning every step */
-			update_game(&in, dyaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch);
+		if (g_scene == SC_GAME) {
+			GameInput in;
+			float dpadYaw, dpadPitch;
+			read_input(&in, &dpadYaw, &dpadPitch, down, held);
+			if (g_online) net_pump();              /* what the server told us since last frame */
+			for (int st = 0; st < steps; st++)     /* snap-turns only happen once, smooth turning every step */
+				update_game(&in, dyaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch);
+			if (g_online) { net_frame(clampf(realDt, 0.0f, 0.1f)); online_watch(); }
+		} else {
+			menu_frame(down);
+		}
 
 		/* settings auto-save (debounced so rapid taps make one write) */
 		if (g_saveDirty && --g_saveDelay <= 0) save_game();
 
-		update_camera();
+		if (g_scene == SC_GAME) update_camera(); else menu_camera();
 		update_fov();
 		update_view();
 		float iod = osGet3DSliderState() * STEREO_IOD_MAX;
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        /* locks to the 60 Hz refresh */
-		hud_build();                               /* dynamic text, written after the GPU finished the last frame */
-		ui_build();
+		if (g_scene == SC_GAME) { hud_build(); ui_build(); }      /* dynamic text, written after the GPU finished the last frame */
+		else                    { menu_hud_build(); menu_ui_build(); }
 		render_eye(topL, -iod);
 		if (iod > 0.0f) render_eye(topR, iod);
 		render_bottom(bot);
@@ -3801,6 +4932,7 @@ int main(int argc, char **argv)
 	}
 
 	if (g_saveDirty) save_game();
+	nt_shutdown();
 	HIDUSER_DisableGyroscope();
 #ifdef HAVE_IRRST
 	if (g_irrstOn) irrstExit();
