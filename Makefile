@@ -27,7 +27,7 @@ CFLAGS  := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) \
            -I$(CTRULIB)/include -I$(PORTLIBS)/include -I$(BUILD)
 LDFLAGS := -specs=3dsx.specs -g $(ARCH)
 LIBPATHS := -L$(CTRULIB)/lib -L$(PORTLIBS)/lib
-LIBS     := -lcitro3d -lctru -lm
+LIBS     := -lcitro3d -lmbedtls -lmbedx509 -lmbedcrypto -lctru -lm
 
 CFILES    := $(wildcard $(SOURCES)/*.c)
 PICAFILES := $(wildcard $(SOURCES)/*.v.pica)
