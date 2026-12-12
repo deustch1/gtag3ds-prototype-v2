@@ -103,7 +103,7 @@ extern const u32 vshader_shbin_size;
  *     #define DEFAULT_SERVER_HOST "gilla3ds-server.yourname.workers.dev"
  * or leave it "" and type it inside the game instead (ONLINE > SET SERVER).  The name you type
  * in the game is remembered on the SD card in sdmc:/gt3ds_server.txt and wins over this line. */
-#define DEFAULT_SERVER_HOST "gilla3ds-server.ammogus123456.workers.dev"
+#define DEFAULT_SERVER_HOST24gilla3ds-server.ammogus123456.workers.dev"
 #ifndef SERVER_PATH
 #define SERVER_PATH "sdmc:/gt3ds_server.txt"
 #endif
@@ -624,15 +624,25 @@ static void nt_thread(void *arg)
 	if (ret < 0) NT_FAIL("COULD NOT SEND TO THE SERVER (%08X)", (unsigned)ret);
 	{
 		int hend = -1;
+		memset(rx, 0, sizeof(rx));
 		while (hend < 0) {
 			if (!NT_LIVE()) goto done;
-			if (rxn >= (int)sizeof(rx) - 1) NT_FAIL("BAD REPLY FROM SERVER");
+			if (rxn >= (int)sizeof(rx) - 1) {
+				/* DIAGNOSTIC: show what really came back = how many bytes, the first 8 as hex, then the first 16 as text */
+				char hx[40], tx[20];
+				int hl = 0;
+				for (int i = 0; i < 8; i++) hl += snprintf(hx + hl, sizeof(hx) - (size_t)hl, "%02X ", (unsigned)rx[i]);
+				for (int i = 0; i < 16; i++) tx[i] = (rx[i] >= 32 && rx[i] < 127) ? (char)rx[i] : '.';
+				tx[16] = 0;
+				NT_FAIL("BAD REPLY %dB %s%s", rxn, hx, tx);
+			}
 			ret = (int)sslcRead(&ctx, rx + rxn, sizeof(rx) - 1 - (size_t)rxn, false);
 			if (ret <= 0) NT_FAIL("NO ANSWER FROM SERVER (%08X)", (unsigned)ret);
 			rxn += ret;
 			rx[rxn] = 0;
-			char *he = strstr((char *)rx, "\r\n\r\n");
-			if (he) hend = (int)(he - (char *)rx) + 4;
+			/* look for the end of the headers byte by byte (strstr would stop at a stray zero byte) */
+			for (int i = 0; i + 3 < rxn; i++)
+				if (rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n') { hend = i + 4; break; }
 		}
 		if (strncmp((char *)rx, "HTTP/1.1 101", 12) != 0)
 			NT_FAIL("SERVER SAID %d - CHECK THE SERVER NAME", atoi((char *)rx + 9));
