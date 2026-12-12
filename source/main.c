@@ -560,16 +560,44 @@ static int ws_peek_frame(const u8 *rx, int rxn, int cap, int *op, int *hl, int *
 #define NT_FAIL(...)   do { NT_SET(NETS_ERROR, __VA_ARGS__); goto done; } while (0)
 
 /* send everything through the secure link.  0 = ok */
+static int g_ntDbgW = -999;                    /* what the first sslcWrite really returned (for the error screen) */
+static int g_ntDbgR = -999;                    /* what the first sslcRead really returned                         */
+
 static int nt_ssl_write_all(sslcContext *c, const u8 *buf, int len)
 {
 	for (int guard = 0; len > 0 && guard < 64; guard++) {
 		int w = (int)sslcWrite(c, buf, (size_t)len);
+		if (guard == 0) g_ntDbgW = w;
 		if (w < 0) return w;
 		if (w == 0 || w >= len) return 0;          /* (0 = all sent, for versions that do not report a count) */
 		buf += w;
 		len -= w;
 	}
 	return len > 0 ? -2 : 0;
+}
+
+/* Read from the secure link into a clean, page-aligned buffer in linear memory that the CPU has not
+ * touched (the 3DS's secure-link service writes into it behind the CPU's back), then copy the bytes out.
+ * nz != NULL (first read only): the buffer is filled with a marker first, so the error screen can tell
+ * "nothing was written" apart from "zeros were written". */
+#define NT_LB 2048
+static int nt_ssl_read(sslcContext *c, u8 *lb, u8 *dst, int cap, int *nz)
+{
+	if (cap > NT_LB) cap = NT_LB;
+	if (nz) {
+		memset(lb, 0xA5, NT_LB);
+		GSPGPU_FlushDataCache(lb, NT_LB);
+	}
+	GSPGPU_InvalidateDataCache(lb, NT_LB);
+	int n = (int)sslcRead(c, lb, (size_t)cap, false);
+	if (nz) g_ntDbgR = n;
+	GSPGPU_InvalidateDataCache(lb, NT_LB);
+	if (n > cap) n = cap;
+	if (n > 0) {
+		memcpy(dst, lb, (size_t)n);
+		if (nz) { int k = 0; for (int i = 0; i < n; i++) if (lb[i] != 0xA5) k++; *nz = k; }
+	}
+	return n;
 }
 
 static void nt_thread(void *arg)
@@ -583,8 +611,14 @@ static void nt_thread(void *arg)
 	u8 txb[200];
 	char req[320];
 	char host[96];
+	u8 *lbuf = NULL;                           /* clean buffer for reads (see nt_ssl_read) */
+	int hsInt = 0;                             /* what the secure handshake reported inside */
+	u32 hsOut = 0;
+	bool firstRead = true;
 
 	snprintf(host, sizeof(host), "%s", g_nt.host);
+	lbuf = (u8 *)linearAlloc(NT_LB);
+	if (!lbuf) NT_FAIL("OUT OF MEMORY");
 
 	/* 1) find the server */
 	NT_SET(NETS_CONNECTING, "FINDING SERVER...");
@@ -610,7 +644,7 @@ static void nt_thread(void *arg)
 	ret = (int)sslcCreateContext(&ctx, fd, SSLCOPT_DisableVerify, host);
 	if (R_FAILED(ret)) NT_FAIL("SECURE LINK SETUP FAILED (%08X)", (unsigned)ret);
 	haveCtx = true;
-	ret = (int)sslcStartConnection(&ctx, NULL, NULL);
+	ret = (int)sslcStartConnection(&ctx, (void *)&hsInt, (void *)&hsOut);
 	if (R_FAILED(ret)) NT_FAIL("SECURE HANDSHAKE FAILED (%08X)", (unsigned)ret);
 	if (!NT_LIVE()) goto done;
 
@@ -623,7 +657,8 @@ static void nt_thread(void *arg)
 	ret = nt_ssl_write_all(&ctx, (const u8 *)req, ret);
 	if (ret < 0) NT_FAIL("COULD NOT SEND TO THE SERVER (%08X)", (unsigned)ret);
 	{
-		int hend = -1;
+		int hend = -1, nz = 0;
+		const int wr0 = g_ntDbgW;
 		memset(rx, 0, sizeof(rx));
 		while (hend < 0) {
 			if (!NT_LIVE()) goto done;
@@ -636,10 +671,18 @@ static void nt_thread(void *arg)
 				tx[16] = 0;
 				NT_FAIL("BAD REPLY %dB %s%s", rxn, hx, tx);
 			}
-			ret = (int)sslcRead(&ctx, rx + rxn, sizeof(rx) - 1 - (size_t)rxn, false);
+			ret = nt_ssl_read(&ctx, lbuf, rx + rxn, (int)sizeof(rx) - 1 - rxn, firstRead ? &nz : NULL);
 			if (ret <= 0) NT_FAIL("NO ANSWER FROM SERVER (%08X)", (unsigned)ret);
 			rxn += ret;
 			rx[rxn] = 0;
+			if (firstRead) {
+				firstRead = false;
+				/* DIAGNOSTIC: the reply does not start like a web page.  R = what the read returned, N = how many bytes
+				 * the 3DS really wrote into the buffer, W = what the write returned, H = what the handshake reported inside, B = first 4 bytes */
+				if (rxn >= 5 && memcmp(rx, "HTTP/", 5) != 0)
+					NT_FAIL("BAD START R%d N%d W%d H%d B%02X%02X%02X%02X", g_ntDbgR, nz, wr0, hsInt,
+					        (unsigned)rx[0], (unsigned)rx[1], (unsigned)rx[2], (unsigned)rx[3]);
+			}
 			/* look for the end of the headers byte by byte (strstr would stop at a stray zero byte) */
 			for (int i = 0; i + 3 < rxn; i++)
 				if (rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n') { hend = i + 4; break; }
@@ -699,7 +742,7 @@ static void nt_thread(void *arg)
 
 		/* wait for the server's next message */
 		if (rxn >= (int)sizeof(rx)) NT_FAIL("SERVER SENT TOO MUCH");
-		ret = (int)sslcRead(&ctx, rx + rxn, sizeof(rx) - (size_t)rxn, false);
+		ret = nt_ssl_read(&ctx, lbuf, rx + rxn, (int)sizeof(rx) - rxn, NULL);
 		if (ret <= 0) NT_FAIL("CONNECTION LOST (%08X)", (unsigned)ret);
 		rxn += ret;
 		g_nt.lastRx = (u32)osGetTime();
@@ -707,6 +750,7 @@ static void nt_thread(void *arg)
 
 done:
 	if (haveCtx) sslcDestroyContext(&ctx);
+	if (lbuf) linearFree(lbuf);
 	if (res) freeaddrinfo(res);
 	if (fd >= 0) close(fd);
 	if (g_nt.gen == gen) {
