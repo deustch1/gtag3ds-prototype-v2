@@ -19,6 +19,12 @@ jobs:
         continue-on-error: true
         run: dkp-pacman -Sy --needed --noconfirm 3ds-dev
 
+      # TLS library for ONLINE play (the game does its own secure connection)
+      - name: Install mbedtls (needed for ONLINE play)
+        run: |
+          dkp-pacman -Sy --needed --noconfirm 3ds-mbedtls
+          dkp-pacman -Qi 3ds-mbedtls | head -n 3
+
       - name: Build
         run: make
 
