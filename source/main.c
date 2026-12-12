@@ -103,7 +103,7 @@ extern const u32 vshader_shbin_size;
  *     #define DEFAULT_SERVER_HOST "gilla3ds-server.yourname.workers.dev"
  * or leave it "" and type it inside the game instead (ONLINE > SET SERVER).  The name you type
  * in the game is remembered on the SD card in sdmc:/gt3ds_server.txt and wins over this line. */
-#define DEFAULT_SERVER_HOST24gilla3ds-server.ammogus123456.workers.dev"
+#define DEFAULT_SERVER_HOST "gilla3ds-server.ammogus123456.workers.dev"
 #ifndef SERVER_PATH
 #define SERVER_PATH "sdmc:/gt3ds_server.txt"
 #endif
